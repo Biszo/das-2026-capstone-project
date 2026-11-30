@@ -2,11 +2,11 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { MemoryStore } = require('./memory-store');
+const { SqliteStore } = require('./sqlite-store');
 const { createServices } = require('./services');
 
 function newServices(options) {
-    return createServices(new MemoryStore(), options);
+    return createServices(new SqliteStore(), options);
 }
 
 function eventInput(overrides = {}) {

@@ -3,7 +3,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
-const { MemoryStore } = require('./memory-store');
+const { SqliteStore } = require('./sqlite-store');
 const { createServices } = require('./services');
 const { handleApi, isApiPath, sendJson } = require('./router');
 
@@ -61,14 +61,17 @@ function createHandler(services) {
 }
 
 // The services are passed in (dependency injection), so tests can use a fresh store each time.
-function createServer(services = createServices(new MemoryStore())) {
+function createServer(services = createServices(new SqliteStore())) {
     return http.createServer(createHandler(services));
 }
 
 if (require.main === module) {
     const port = Number(process.env.PORT) || 3000;
-    createServer().listen(port, () => {
+    const file = process.env.DATABASE_FILE || path.join(__dirname, '..', 'data', 'ticketing.db');
+    const services = createServices(new SqliteStore(file));
+    createServer(services).listen(port, () => {
         console.log(`Server running at http://localhost:${port}`);
+        console.log(`Data is stored in ${file}`);
     });
 }
 

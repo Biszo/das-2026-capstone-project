@@ -4,11 +4,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createServer } = require('./server');
 const { createServices } = require('./services');
-const { MemoryStore } = require('./memory-store');
+const { SqliteStore } = require('./sqlite-store');
 
 function start(t) {
     return new Promise((resolve) => {
-        const server = createServer(createServices(new MemoryStore()));
+        const server = createServer(createServices(new SqliteStore()));
         server.listen(0, '127.0.0.1', () => {
             t.after(() => {
                 server.closeAllConnections();
