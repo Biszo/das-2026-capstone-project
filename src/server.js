@@ -3,6 +3,9 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const { MemoryStore } = require('./memory-store');
+const { createServices } = require('./services');
+const { handleApi, isApiPath, sendJson } = require('./router');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const TYPES = {
@@ -11,11 +14,6 @@ const TYPES = {
     '.js': 'text/javascript; charset=utf-8',
     '.json': 'application/json; charset=utf-8',
 };
-
-function sendJson(res, status, body) {
-    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify(body));
-}
 
 function serveStatic(pathname, res) {
     let requested;
@@ -40,20 +38,31 @@ function serveStatic(pathname, res) {
     });
 }
 
-function handleRequest(req, res) {
-    const url = new URL(req.url, 'http://localhost');
+function createHandler(services) {
+    return function handleRequest(req, res) {
+        let url;
+        try {
+            url = new URL(req.url, 'http://localhost');
+        } catch {
+            return sendJson(res, 400, { error: { code: 'BAD_REQUEST', message: 'Bad URL.' } });
+        }
 
-    if (req.method !== 'GET') {
-        return sendJson(res, 405, { error: { code: 'METHOD_NOT_ALLOWED', message: 'Use GET.' } });
-    }
-    if (url.pathname === '/health') {
-        return sendJson(res, 200, { status: 'ok' });
-    }
-    return serveStatic(url.pathname, res);
+        if (isApiPath(url.pathname)) {
+            return handleApi(services, req, res, url);
+        }
+        if (req.method !== 'GET') {
+            return sendJson(res, 405, { error: { code: 'METHOD_NOT_ALLOWED', message: 'Use GET.' } });
+        }
+        if (url.pathname === '/health') {
+            return sendJson(res, 200, { status: 'ok' });
+        }
+        return serveStatic(url.pathname, res);
+    };
 }
 
-function createServer() {
-    return http.createServer(handleRequest);
+// The services are passed in (dependency injection), so tests can use a fresh store each time.
+function createServer(services = createServices(new MemoryStore())) {
+    return http.createServer(createHandler(services));
 }
 
 if (require.main === module) {
