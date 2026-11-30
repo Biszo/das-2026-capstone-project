@@ -8,6 +8,7 @@
   },
 "scripts": {
   "start": "node src/server.js",
+  "oversell": "node src/oversell-demo.js",
   "demo": "node src/demo.js",
   "benchmark": "node src/benchmark.js",
   "test": "node --test"
