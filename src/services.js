@@ -1,7 +1,6 @@
 'use strict';
 
 const { createEvent } = require('./event');
-const { TicketingSystem, TicketingError } = require('./booking-system');
 const { searchEvents } = require('./search');
 const { sortEvents } = require('./sort');
 const { nextState, InvalidTransitionError } = require('./booking-state');
@@ -15,19 +14,10 @@ class ApiError extends Error {
     }
 }
 
-const STATUS_BY_CODE = {
-    VALIDATION: 400,
-    NOT_FOUND: 404,
-    SOLD_OUT: 409,
-    NOT_SOLD_OUT: 409,
-    ALREADY_CANCELLED: 409,
-    INVALID_TRANSITION: 409,
-};
-
 function toApiError(error) {
     if (error instanceof ApiError) return error;
-    if (error instanceof TicketingError || error instanceof InvalidTransitionError) {
-        return new ApiError(STATUS_BY_CODE[error.code] || 400, error.code, error.message);
+    if (error instanceof InvalidTransitionError) {
+        return new ApiError(409, error.code, error.message);
     }
     return new ApiError(500, 'INTERNAL', 'Something went wrong.');
 }
@@ -64,6 +54,18 @@ function optionalNumber(value, label) {
     return number;
 }
 
+function validateAttendeeName(name) {
+    if (typeof name !== 'string' || name.trim() === '') {
+        throw new ApiError(400, 'VALIDATION', 'Attendee name must not be empty.');
+    }
+}
+
+function validateQuantity(quantity) {
+    if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 10) {
+        throw new ApiError(400, 'VALIDATION', 'Quantity must be a whole number from 1 to 10.');
+    }
+}
+
 // Mock payment: no real money moves. This test card number is always declined.
 async function mockPayment({ cardNumber }) {
     if (cardNumber === '4000000000000002') {
@@ -72,48 +74,47 @@ async function mockPayment({ cardNumber }) {
     return { approved: true };
 }
 
+// The outside world says "evt_1"; the database uses the plain number 1.
+function parseEventId(eventId) {
+    const match = /^evt_(\d+)$/.exec(String(eventId));
+    if (!match) throw new ApiError(404, 'NOT_FOUND', `Event "${eventId}" was not found.`);
+    return Number(match[1]);
+}
+
+function presentEvent(event) {
+    return {
+        id: `evt_${event.id}`,
+        name: event.name,
+        city: event.city,
+        date: event.date,
+        published: event.published,
+        tiers: event.tiers.map((tier) => ({
+            name: tier.name,
+            priceKobo: tier.priceKobo,
+            capacity: tier.capacity,
+            seatsSold: tier.seatsSold,
+            seatsAvailable: tier.capacity - tier.seatsSold,
+        })),
+    };
+}
+
+function presentBooking(booking) {
+    return { ...booking, eventId: `evt_${booking.eventId}` };
+}
+
 function createServices(store, options = {}) {
     const processPayment = options.processPayment || mockPayment;
 
     async function requireEvent(eventId) {
-        const record = await store.getEventRecord(eventId);
-        if (!record) throw new ApiError(404, 'NOT_FOUND', `Event "${eventId}" was not found.`);
-        return record;
+        const event = await store.getEvent(parseEventId(eventId));
+        if (!event) throw new ApiError(404, 'NOT_FOUND', `Event "${eventId}" was not found.`);
+        return event;
     }
 
-    function findBooking(record, reference) {
-        const booking = record.ticketing.getBooking(reference);
+    async function requireBooking(event, reference) {
+        const booking = await store.getBooking(event.id, reference);
         if (!booking) throw new ApiError(404, 'NOT_FOUND', `Booking "${reference}" was not found.`);
         return booking;
-    }
-
-    function presentEvent(record) {
-        return {
-            id: record.id,
-            name: record.event.name,
-            city: record.event.city,
-            date: record.event.date,
-            published: record.published,
-            tiers: record.event.tiers.map((tier) => ({
-                name: tier.name,
-                priceKobo: tier.priceKobo,
-                capacity: tier.capacity,
-                seatsSold: tier.seatsSold,
-                seatsAvailable: tier.capacity - tier.seatsSold,
-            })),
-        };
-    }
-
-    function presentBooking(record, booking) {
-        return {
-            reference: booking.reference,
-            eventId: record.id,
-            attendeeName: booking.attendeeName,
-            tierName: booking.tierName,
-            quantity: booking.quantity,
-            totalPriceKobo: booking.totalPriceKobo,
-            status: record.bookingStates.get(booking.reference),
-        };
     }
 
     async function createEventDraft(input) {
@@ -121,19 +122,14 @@ function createServices(store, options = {}) {
         const event = asValidation(() =>
             createEvent(body.name, body.tiers, { city: body.city ?? null, date: body.date ?? null }),
         );
-        const record = await store.createEventRecord({
-            event,
-            ticketing: new TicketingSystem(event),
-            published: false,
-            bookingStates: new Map(),
-        });
-        return presentEvent(record);
+        const id = await store.createEvent(event);
+        return presentEvent(await store.getEvent(id));
     }
 
     async function publishEvent(eventId) {
-        const record = await requireEvent(eventId);
-        record.published = true;
-        return presentEvent(record);
+        const event = await requireEvent(eventId);
+        await store.publishEvent(event.id);
+        return presentEvent(await store.getEvent(event.id));
     }
 
     async function getEvent(eventId) {
@@ -141,10 +137,7 @@ function createServices(store, options = {}) {
     }
 
     async function listEvents(query = {}) {
-        const records = (await store.listEventRecords()).filter((record) => record.published);
-        // search and sort return the same event objects, so a Map finds the record again.
-        const recordByEvent = new Map(records.map((record) => [record.event, record]));
-
+        const published = (await store.listEvents()).filter((event) => event.published);
         const filters = {
             text: query.text,
             city: query.city,
@@ -153,63 +146,93 @@ function createServices(store, options = {}) {
             minPriceKobo: optionalNumber(query.minPriceKobo, 'minPriceKobo'),
             maxPriceKobo: optionalNumber(query.maxPriceKobo, 'maxPriceKobo'),
         };
-        const found = asValidation(() => searchEvents(records.map((r) => r.event), filters));
+        const found = asValidation(() => searchEvents(published, filters));
         const ordered = query.sort
             ? asValidation(() => sortEvents(found, query.sort, query.direction || 'asc'))
             : found;
-        return ordered.map((event) => presentEvent(recordByEvent.get(event)));
+        return ordered.map(presentEvent);
     }
 
     async function createBooking(eventId, input) {
-        const record = await requireEvent(eventId);
-        if (!record.published) {
+        const event = await requireEvent(eventId);
+        if (!event.published) {
             throw new ApiError(409, 'NOT_PUBLISHED', 'This event is not published yet.');
         }
         const body = input || {};
-        const booking = record.ticketing.book(body.attendeeName, body.tierName, body.quantity);
-        record.bookingStates.set(booking.reference, 'pending');
-        return presentBooking(record, booking);
+        validateAttendeeName(body.attendeeName);
+        validateQuantity(body.quantity);
+        if (typeof body.tierName !== 'string' || body.tierName.trim() === '') {
+            throw new ApiError(400, 'VALIDATION', 'Ticket tier name must be a non-empty string.');
+        }
+
+        const result = await store.createBooking({
+            eventId: event.id,
+            tierName: body.tierName,
+            attendeeName: body.attendeeName.trim(),
+            quantity: body.quantity,
+        });
+        if (result.outcome === 'no_tier') {
+            throw new ApiError(404, 'NOT_FOUND', `Ticket tier "${body.tierName}" was not found.`);
+        }
+        if (result.outcome === 'sold_out') {
+            throw new ApiError(
+                409,
+                'SOLD_OUT',
+                `Only ${result.seatsAvailable} seat(s) remain in "${body.tierName}"; cannot book ${body.quantity}.`,
+            );
+        }
+        return presentBooking(result.booking);
     }
 
     async function getBooking(eventId, reference) {
-        const record = await requireEvent(eventId);
-        return presentBooking(record, findBooking(record, reference));
+        const event = await requireEvent(eventId);
+        return presentBooking(await requireBooking(event, reference));
     }
 
     async function payBooking(eventId, reference, input) {
-        const record = await requireEvent(eventId);
-        const booking = findBooking(record, reference);
+        const event = await requireEvent(eventId);
+        const booking = await requireBooking(event, reference);
         const cardNumber = (input || {}).cardNumber;
         if (typeof cardNumber !== 'string' || !/^\d{16}$/.test(cardNumber)) {
             throw new ApiError(400, 'VALIDATION', 'cardNumber must be 16 digits.');
         }
 
         // Refuse before taking any money if the booking cannot be paid.
-        nextState(record.bookingStates.get(reference), 'pay');
+        const target = nextState(booking.status, 'pay');
 
         const result = await processPayment({ amountKobo: booking.totalPriceKobo, cardNumber });
         if (!result.approved) throw new ApiError(402, 'PAYMENT_DECLINED', result.reason);
 
-        // Check again: the state may have changed while we waited for the payment.
-        record.bookingStates.set(reference, nextState(record.bookingStates.get(reference), 'pay'));
-        return presentBooking(record, booking);
+        // Only mark it paid if it is STILL in the state we checked: it may have
+        // been cancelled while we waited for the payment.
+        const change = await store.changeBookingStatus(reference, booking.status, target);
+        if (!change.changed) {
+            throw new ApiError(409, 'INVALID_TRANSITION', 'The booking changed while the payment was being processed.');
+        }
+        return presentBooking(await requireBooking(event, reference));
     }
 
     async function cancelBooking(eventId, reference) {
-        const record = await requireEvent(eventId);
-        const booking = findBooking(record, reference);
-        const state = record.bookingStates.get(reference);
-        if (state === 'paid') {
+        const event = await requireEvent(eventId);
+        const booking = await requireBooking(event, reference);
+        if (booking.status === 'paid') {
             throw new ApiError(
                 409,
                 'REFUND_REQUIRED',
                 'Paid bookings can only be cancelled once refunds exist (Build 8).',
             );
         }
-        nextState(state, 'cancel');
-        const result = record.ticketing.cancel(reference);
-        record.bookingStates.set(reference, 'cancelled');
-        return { booking: presentBooking(record, booking), seatsReleased: result.seatsReleased };
+        const target = nextState(booking.status, 'cancel');
+        const change = await store.changeBookingStatus(reference, booking.status, target, {
+            releaseSeats: true,
+        });
+        if (!change.changed) {
+            throw new ApiError(409, 'INVALID_TRANSITION', 'The booking changed before it could be cancelled.');
+        }
+        return {
+            booking: presentBooking(await requireBooking(event, reference)),
+            seatsReleased: change.seatsReleased,
+        };
     }
 
     return {
