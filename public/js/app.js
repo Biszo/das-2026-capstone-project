@@ -1,5 +1,6 @@
 import { listEvents } from './api.js';
 import { el, formatMoney, formatDate } from './dom.js';
+import { showEvent } from './event-page.js';
 
 const main = document.getElementById('main');
 
@@ -78,43 +79,27 @@ function filterForm(cities, onChange) {
     return form;
 }
 
-async function showEvents() {
-    main.replaceChildren(el('p', { role: 'status' }, 'Loading events…'));
-    const everything = await listEvents();
-    const cities = [...new Set(everything.map((event) => event.city))].sort();
-
-    const results = el('ul', { class: 'event-list' });
-    const status = el('p', { role: 'status', class: 'status' });
-    let latest = 0;
-
-    async function refresh(query) {
-        latest += 1;
-        const ticket = latest;
-        try {
-            const events = await listEvents(query);
-            if (ticket !== latest) return; // a newer search has already started
-            results.replaceChildren(...events.map(eventCard));
-            status.textContent =
-                events.length === 0 ? 'No events match your search.' : `${events.length} event(s) found.`;
-        } catch (error) {
-            status.textContent = error.message;
-        }
-    }
-
+function showCheckoutPlaceholder(reference) {
     main.replaceChildren(
-        el('h2', {}, 'Upcoming events'),
-        filterForm(cities, refresh),
-        status,
-        results,
+        el('h2', {}, 'Reserved'),
+        el('p', {}, `Your reservation ${reference} is held. Checkout arrives in the next step.`),
+        el('p', {}, el('a', { href: '#/' }, 'Back to events')),
     );
-    await refresh({});
 }
 
 async function route() {
+    const hash = location.hash;
     try {
-        await showEvents();
+        const eventMatch = /^#\/events\/([\w-]+)$/.exec(hash);
+        const checkoutMatch = /^#\/checkout\/([\w-]+)$/.exec(hash);
+        if (eventMatch) await showEvent(main, eventMatch[1]);
+        else if (checkoutMatch) showCheckoutPlaceholder(checkoutMatch[1]);
+        else await showEvents();
     } catch (error) {
-        main.replaceChildren(el('p', { role: 'alert', class: 'error' }, error.message));
+        main.replaceChildren(
+            el('p', { role: 'alert', class: 'error' }, error.message),
+            el('p', {}, el('a', { href: '#/' }, '← All events')),
+        );
     }
     main.focus();
 }
