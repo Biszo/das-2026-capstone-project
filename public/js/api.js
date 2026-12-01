@@ -10,7 +10,13 @@ export class ApiError extends Error {
     }
 }
 
-const HOLD_MS = 10 * 60 * 1000;
+// A reservation is held for 10 minutes. For testing, open the site with ?hold=15
+// to make the hold 15 seconds long.
+const holdSeconds =
+    typeof location === 'undefined'
+        ? 600
+        : Number(new URLSearchParams(location.search).get('hold')) || 600;
+const HOLD_MS = holdSeconds * 1000;
 const DECLINED_CARD = '4000000000000002';
 
 const events = [
@@ -82,6 +88,21 @@ function findBooking(reference) {
     return booking;
 }
 
+function releaseSeats(booking) {
+    const tier = findEvent(booking.eventId).tiers.find((t) => t.name === booking.tierName);
+    tier.seatsSold -= booking.quantity;
+}
+
+// Unpaid reservations whose time has run out give their seats back.
+function expireOldHolds() {
+    for (const booking of bookings.values()) {
+        if (booking.status === 'pending' && Date.now() > booking.expiresAt) {
+            booking.status = 'expired';
+            releaseSeats(booking);
+        }
+    }
+}
+
 const SORT_KEYS = {
     date: (event) => Date.parse(event.date),
     price: lowestPrice,
@@ -96,6 +117,7 @@ function sortEvents(list, key, direction) {
 
 export async function listEvents(query = {}) {
     await wait();
+    expireOldHolds();
     const text = (query.text || '').trim().toLowerCase();
     const city = (query.city || '').trim().toLowerCase();
     const maxPriceKobo = Number(query.maxPriceKobo) || Infinity;
@@ -110,11 +132,13 @@ export async function listEvents(query = {}) {
 
 export async function getEvent(eventId) {
     await wait();
+    expireOldHolds();
     return copy(present(findEvent(eventId)));
 }
 
 export async function createBooking(eventId, { tierName, attendeeName, quantity }) {
     await wait();
+    expireOldHolds();
     const event = findEvent(eventId);
     const tier = event.tiers.find((candidate) => candidate.name === tierName);
     if (!tier) throw new ApiError('NOT_FOUND', 'That ticket type was not found.');
@@ -149,21 +173,22 @@ export async function createBooking(eventId, { tierName, attendeeName, quantity 
     return copy(booking);
 }
 
-function releaseSeats(booking) {
-    const tier = findEvent(booking.eventId).tiers.find((t) => t.name === booking.tierName);
-    tier.seatsSold -= booking.quantity;
+export async function getBooking(reference) {
+    await wait();
+    expireOldHolds();
+    const booking = findBooking(reference);
+    return copy({ ...booking, eventName: findEvent(booking.eventId).name });
 }
 
 export async function payBooking(reference, { cardNumber } = {}) {
     await wait(600);
+    expireOldHolds();
     const booking = findBooking(reference);
+    if (booking.status === 'expired') {
+        throw new ApiError('HOLD_EXPIRED', 'Your reservation ran out of time. Please start again.');
+    }
     if (booking.status !== 'pending') {
         throw new ApiError('INVALID_STATE', `This booking is already ${booking.status}.`);
-    }
-    if (Date.now() > booking.expiresAt) {
-        booking.status = 'expired';
-        releaseSeats(booking);
-        throw new ApiError('HOLD_EXPIRED', 'Your reservation ran out of time. Please start again.');
     }
     if (typeof cardNumber !== 'string' || !/^\d{16}$/.test(cardNumber)) {
         throw new ApiError('VALIDATION', 'The card number must be 16 digits.');
@@ -177,6 +202,7 @@ export async function payBooking(reference, { cardNumber } = {}) {
 
 export async function cancelBooking(reference) {
     await wait();
+    expireOldHolds();
     const booking = findBooking(reference);
     if (booking.status !== 'pending') {
         throw new ApiError('INVALID_STATE', `A ${booking.status} booking cannot be cancelled.`);

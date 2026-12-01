@@ -41,3 +41,11 @@ a { color: var(--accent); }
 fieldset { border: 1px solid var(--fg); border-radius: 0.5rem; margin: 1rem 0; }
 button { font: inherit; padding: 0.6rem 1.2rem; border-radius: 0.25rem; border: 2px solid var(--accent); background: var(--accent); color: var(--bg); font-weight: 700; cursor: pointer; }
 button:disabled { opacity: 0.6; cursor: not-allowed; }
+
+.summary { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; }
+.summary dt { font-weight: 600; }
+.summary dd { margin: 0; }
+.countdown { font-size: 1.25rem; font-weight: 700; }
+.urgent { color: var(--danger); }
+.hint { font-size: 0.9rem; }
+button.secondary { background: transparent; color: var(--accent); }

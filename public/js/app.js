@@ -1,6 +1,7 @@
 import { listEvents } from './api.js';
 import { el, formatMoney, formatDate } from './dom.js';
 import { showEvent } from './event-page.js';
+import { showCheckout, stopCheckoutTimer } from './checkout-page.js';
 
 const main = document.getElementById('main');
 
@@ -79,21 +80,14 @@ function filterForm(cities, onChange) {
     return form;
 }
 
-function showCheckoutPlaceholder(reference) {
-    main.replaceChildren(
-        el('h2', {}, 'Reserved'),
-        el('p', {}, `Your reservation ${reference} is held. Checkout arrives in the next step.`),
-        el('p', {}, el('a', { href: '#/' }, 'Back to events')),
-    );
-}
-
 async function route() {
+    stopCheckoutTimer();
     const hash = location.hash;
     try {
         const eventMatch = /^#\/events\/([\w-]+)$/.exec(hash);
         const checkoutMatch = /^#\/checkout\/([\w-]+)$/.exec(hash);
         if (eventMatch) await showEvent(main, eventMatch[1]);
-        else if (checkoutMatch) showCheckoutPlaceholder(checkoutMatch[1]);
+        else if (checkoutMatch) await showCheckout(main, checkoutMatch[1]);
         else await showEvents();
     } catch (error) {
         main.replaceChildren(
