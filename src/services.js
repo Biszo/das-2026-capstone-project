@@ -247,4 +247,4 @@ function createServices(store, options = {}) {
     };
 }
 
-module.exports = { createServices, ApiError, toApiError };
+module.exports = { createServices, ApiError, toApiError, guarded };

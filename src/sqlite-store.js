@@ -42,10 +42,65 @@ class SqliteStore {
         this.db = new DatabaseSync(filename);
         this.db.exec('PRAGMA foreign_keys = ON');
         this.db.exec(SCHEMA);
+        this.migrate();
     }
 
     close() {
         this.db.close();
+    }
+    // Schema changes are numbered. PRAGMA user_version remembers which ones this file has.
+    migrate() {
+        const { user_version: version } = this.db.prepare('PRAGMA user_version').get();
+        if (version >= 2) return;
+        this.transaction(() => {
+            this.db.exec(`
+        CREATE TABLE IF NOT EXISTS users (
+          id INTEGER PRIMARY KEY,
+          email TEXT NOT NULL UNIQUE,
+          name TEXT NOT NULL,
+          password_hash TEXT NOT NULL,
+          role TEXT NOT NULL CHECK (role IN ('organizer', 'attendee', 'staff'))
+        );
+        ALTER TABLE events ADD COLUMN organizer_id INTEGER REFERENCES users (id);
+        ALTER TABLE bookings ADD COLUMN user_id INTEGER REFERENCES users (id);
+        PRAGMA user_version = 2;
+      `);
+        });
+    }
+
+    async createUser({ email, name, passwordHash, role }) {
+        try {
+            const result = this.db
+                .prepare('INSERT INTO users (email, name, password_hash, role) VALUES (?, ?, ?, ?)')
+                .run(email, name, passwordHash, role);
+            return { outcome: 'ok', user: { id: Number(result.lastInsertRowid), email, name, role } };
+        } catch (error) {
+            if (/UNIQUE constraint failed: users\.email/.test(error.message)) {
+                return { outcome: 'email_taken' };
+            }
+            throw error;
+        }
+    }
+
+    async findUserByEmail(email) {
+        const row = this.db
+            .prepare('SELECT id, email, name, role, password_hash FROM users WHERE email = ?')
+            .get(email);
+        if (!row) return null;
+        return {
+            id: row.id,
+            email: row.email,
+            name: row.name,
+            role: row.role,
+            passwordHash: row.password_hash,
+        };
+    }
+
+    async getUser(id) {
+        const row = this.db
+            .prepare('SELECT id, email, name, role FROM users WHERE id = ?')
+            .get(id);
+        return row ? { id: row.id, email: row.email, name: row.name, role: row.role } : null;
     }
 
     // Runs fn as one unit: all of its changes happen, or none of them do.
