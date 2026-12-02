@@ -66,6 +66,21 @@ function validateQuantity(quantity) {
     }
 }
 
+// AUTHENTICATION: is there a logged-in user at all?
+function requireLogin(actor) {
+    if (!actor) throw new ApiError(401, 'UNAUTHENTICATED', 'Please log in.');
+    return actor;
+}
+
+// AUTHORIZATION, part 1: is this the right kind of account?
+function requireRole(actor, role) {
+    requireLogin(actor);
+    if (actor.role !== role) {
+        throw new ApiError(403, 'FORBIDDEN', `Only ${role}s can do this.`);
+    }
+    return actor;
+}
+
 // Mock payment: no real money moves. This test card number is always declined.
 async function mockPayment({ cardNumber }) {
     if (cardNumber === '4000000000000002') {
@@ -98,8 +113,10 @@ function presentEvent(event) {
     };
 }
 
+// The buyer's user id stays inside the server.
 function presentBooking(booking) {
-    return { ...booking, eventId: `evt_${booking.eventId}` };
+    const { userId, ...visible } = booking;
+    return { ...visible, eventId: `evt_${booking.eventId}` };
 }
 
 function createServices(store, options = {}) {
@@ -111,29 +128,74 @@ function createServices(store, options = {}) {
         return event;
     }
 
-    async function requireBooking(event, reference) {
+    // AUTHORIZATION, part 2: does this event belong to this organizer?
+    function requireOwner(actor, event) {
+        if (event.organizerId !== actor.id) {
+            throw new ApiError(403, 'FORBIDDEN', 'This event belongs to another organizer.');
+        }
+    }
+
+    // Drafts are private: only the organizer who made one can see it.
+    async function requireVisibleEvent(actor, eventId) {
+        const event = await requireEvent(eventId);
+        const isOwner = Boolean(actor) && event.organizerId === actor.id;
+        if (!event.published && !isOwner) {
+            throw new ApiError(404, 'NOT_FOUND', `Event "${eventId}" was not found.`);
+        }
+        return event;
+    }
+
+    // A booking can be seen by the person who made it. With ownerOnly false, the
+    // organizer of the event can see it too. Anyone else is told it does not exist.
+    async function findAccessibleBooking(actor, event, reference, { ownerOnly }) {
         const booking = await store.getBooking(event.id, reference);
-        if (!booking) throw new ApiError(404, 'NOT_FOUND', `Booking "${reference}" was not found.`);
+        const isBuyer = Boolean(booking) && booking.userId === actor.id;
+        const isHost =
+            Boolean(booking) && !ownerOnly && actor.role === 'organizer' && event.organizerId === actor.id;
+        if (!isBuyer && !isHost) {
+            throw new ApiError(404, 'NOT_FOUND', `Booking "${reference}" was not found.`);
+        }
         return booking;
     }
 
-    async function createEventDraft(input) {
+    async function createEventDraft(actor, input) {
+        requireRole(actor, 'organizer');
         const body = input || {};
         const event = asValidation(() =>
             createEvent(body.name, body.tiers, { city: body.city ?? null, date: body.date ?? null }),
         );
-        const id = await store.createEvent(event);
+        const id = await store.createEvent(event, actor.id);
         return presentEvent(await store.getEvent(id));
     }
 
-    async function publishEvent(eventId) {
+    async function updateEvent(actor, eventId, input) {
+        requireRole(actor, 'organizer');
         const event = await requireEvent(eventId);
+        requireOwner(actor, event);
+        const body = input || {};
+        const pick = (key) => (body[key] === undefined ? event[key] : body[key]);
+        // Reuse the same validation as creating an event.
+        const checked = asValidation(() =>
+            createEvent(pick('name'), event.tiers, { city: pick('city'), date: pick('date') }),
+        );
+        await store.updateEvent(event.id, {
+            name: checked.name,
+            city: checked.city,
+            date: checked.date,
+        });
+        return presentEvent(await store.getEvent(event.id));
+    }
+
+    async function publishEvent(actor, eventId) {
+        requireRole(actor, 'organizer');
+        const event = await requireEvent(eventId);
+        requireOwner(actor, event);
         await store.publishEvent(event.id);
         return presentEvent(await store.getEvent(event.id));
     }
 
-    async function getEvent(eventId) {
-        return presentEvent(await requireEvent(eventId));
+    async function getEvent(actor, eventId) {
+        return presentEvent(await requireVisibleEvent(actor, eventId));
     }
 
     async function listEvents(query = {}) {
@@ -153,11 +215,14 @@ function createServices(store, options = {}) {
         return ordered.map(presentEvent);
     }
 
-    async function createBooking(eventId, input) {
-        const event = await requireEvent(eventId);
-        if (!event.published) {
-            throw new ApiError(409, 'NOT_PUBLISHED', 'This event is not published yet.');
-        }
+    async function listMyEvents(actor) {
+        requireRole(actor, 'organizer');
+        return (await store.listEventsByOrganizer(actor.id)).map(presentEvent);
+    }
+
+    async function createBooking(actor, eventId, input) {
+        requireRole(actor, 'attendee');
+        const event = await requireVisibleEvent(actor, eventId);
         const body = input || {};
         validateAttendeeName(body.attendeeName);
         validateQuantity(body.quantity);
@@ -170,6 +235,7 @@ function createServices(store, options = {}) {
             tierName: body.tierName,
             attendeeName: body.attendeeName.trim(),
             quantity: body.quantity,
+            userId: actor.id,
         });
         if (result.outcome === 'no_tier') {
             throw new ApiError(404, 'NOT_FOUND', `Ticket tier "${body.tierName}" was not found.`);
@@ -181,17 +247,31 @@ function createServices(store, options = {}) {
                 `Only ${result.seatsAvailable} seat(s) remain in "${body.tierName}"; cannot book ${body.quantity}.`,
             );
         }
-        return presentBooking(result.booking);
+        return presentBooking({ ...result.booking, eventName: event.name });
     }
 
-    async function getBooking(eventId, reference) {
+    async function getBooking(actor, eventId, reference) {
+        requireLogin(actor);
         const event = await requireEvent(eventId);
-        return presentBooking(await requireBooking(event, reference));
+        return presentBooking(await findAccessibleBooking(actor, event, reference, { ownerOnly: false }));
     }
 
-    async function payBooking(eventId, reference, input) {
+    async function listMyBookings(actor) {
+        requireRole(actor, 'attendee');
+        return (await store.listBookingsForUser(actor.id)).map(presentBooking);
+    }
+
+    async function listEventBookings(actor, eventId) {
+        requireRole(actor, 'organizer');
         const event = await requireEvent(eventId);
-        const booking = await requireBooking(event, reference);
+        requireOwner(actor, event);
+        return (await store.listBookingsForEvent(event.id)).map(presentBooking);
+    }
+
+    async function payBooking(actor, eventId, reference, input) {
+        requireLogin(actor);
+        const event = await requireEvent(eventId);
+        const booking = await findAccessibleBooking(actor, event, reference, { ownerOnly: true });
         const cardNumber = (input || {}).cardNumber;
         if (typeof cardNumber !== 'string' || !/^\d{16}$/.test(cardNumber)) {
             throw new ApiError(400, 'VALIDATION', 'cardNumber must be 16 digits.');
@@ -209,12 +289,13 @@ function createServices(store, options = {}) {
         if (!change.changed) {
             throw new ApiError(409, 'INVALID_TRANSITION', 'The booking changed while the payment was being processed.');
         }
-        return presentBooking(await requireBooking(event, reference));
+        return presentBooking(await store.getBooking(event.id, reference));
     }
 
-    async function cancelBooking(eventId, reference) {
+    async function cancelBooking(actor, eventId, reference) {
+        requireLogin(actor);
         const event = await requireEvent(eventId);
-        const booking = await requireBooking(event, reference);
+        const booking = await findAccessibleBooking(actor, event, reference, { ownerOnly: true });
         if (booking.status === 'paid') {
             throw new ApiError(
                 409,
@@ -230,18 +311,22 @@ function createServices(store, options = {}) {
             throw new ApiError(409, 'INVALID_TRANSITION', 'The booking changed before it could be cancelled.');
         }
         return {
-            booking: presentBooking(await requireBooking(event, reference)),
+            booking: presentBooking(await store.getBooking(event.id, reference)),
             seatsReleased: change.seatsReleased,
         };
     }
 
     return {
         createEvent: guarded(createEventDraft),
+        updateEvent: guarded(updateEvent),
         publishEvent: guarded(publishEvent),
         getEvent: guarded(getEvent),
         listEvents: guarded(listEvents),
+        listMyEvents: guarded(listMyEvents),
         createBooking: guarded(createBooking),
         getBooking: guarded(getBooking),
+        listMyBookings: guarded(listMyBookings),
+        listEventBookings: guarded(listEventBookings),
         payBooking: guarded(payBooking),
         cancelBooking: guarded(cancelBooking),
     };
