@@ -147,3 +147,87 @@ test('data survives a restart', async (t) => {
     assert.equal((await after.getBooking(id, 'TKT-000001')).attendeeName, 'Ada');
     after.close();
 });
+
+
+async function makeUser(store, role, name) {
+    const result = await store.createUser({
+        email: `${name.toLowerCase()}@example.com`,
+        name,
+        passwordHash: 'not-used',
+        role,
+    });
+    return result.user;
+}
+
+test('an event remembers its organizer', async () => {
+    const store = new SqliteStore();
+    const olu = await makeUser(store, 'organizer', 'Olu');
+    const kemi = await makeUser(store, 'organizer', 'Kemi');
+    const mine = await store.createEvent(sampleEvent({ name: 'Olu event' }), olu.id);
+    await store.createEvent(sampleEvent({ name: 'Kemi event' }), kemi.id);
+    assert.equal((await store.getEvent(mine)).organizerId, olu.id);
+    const list = await store.listEventsByOrganizer(olu.id);
+    assert.deepEqual(list.map((event) => event.name), ['Olu event']);
+});
+
+test('event details can be updated', async () => {
+    const store = new SqliteStore();
+    const id = await store.createEvent(sampleEvent());
+    const changed = await store.updateEvent(id, { name: 'Renamed', city: 'Akure', date: null });
+    assert.equal(changed, true);
+    const event = await store.getEvent(id);
+    assert.deepEqual([event.name, event.city, event.date], ['Renamed', 'Akure', null]);
+    assert.equal(await store.updateEvent(99, { name: 'x', city: null, date: null }), false);
+});
+
+test('a booking remembers who made it', async () => {
+    const store = new SqliteStore();
+    const eventId = await store.createEvent(sampleEvent());
+    const ada = await makeUser(store, 'attendee', 'Ada');
+    const bayo = await makeUser(store, 'attendee', 'Bayo');
+    const first = await store.createBooking({
+        eventId,
+        tierName: 'General',
+        attendeeName: 'Ada',
+        quantity: 1,
+        userId: ada.id,
+    });
+    await store.createBooking({
+        eventId,
+        tierName: 'General',
+        attendeeName: 'Bayo',
+        quantity: 1,
+        userId: bayo.id,
+    });
+    const loaded = await store.getBooking(eventId, first.booking.reference);
+    assert.equal(loaded.userId, ada.id);
+    assert.equal(loaded.eventName, 'Lagos Live');
+    const mine = await store.listBookingsForUser(ada.id);
+    assert.deepEqual(mine.map((booking) => booking.attendeeName), ['Ada']);
+});
+
+test('bookings can be listed per event', async () => {
+    const store = new SqliteStore();
+    const first = await store.createEvent(sampleEvent());
+    const second = await store.createEvent(sampleEvent({ name: 'Other' }));
+    await book(store, first, 'Ada');
+    await book(store, second, 'Bayo');
+    const list = await store.listBookingsForEvent(first);
+    assert.deepEqual(list.map((booking) => booking.attendeeName), ['Ada']);
+});
+
+test('reopening a database keeps its data and its schema version', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ticketing-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'test.db');
+
+    const first = new SqliteStore(file);
+    const organizer = await makeUser(first, 'organizer', 'Olu');
+    const id = await first.createEvent(sampleEvent(), organizer.id);
+    first.close();
+
+    const second = new SqliteStore(file);
+    assert.equal(second.db.prepare('PRAGMA user_version').get().user_version, 2);
+    assert.equal((await second.getEvent(id)).organizerId, organizer.id);
+    second.close();
+});

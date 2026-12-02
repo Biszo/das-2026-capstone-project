@@ -34,6 +34,16 @@ const SCHEMA = `
   );
 `;
 
+const EVENT_SELECT = 'SELECT id, name, city, date, published, organizer_id FROM events';
+
+const BOOKING_SELECT = `
+  SELECT b.reference, b.event_id, e.name AS event_name, t.name AS tier_name,
+         b.attendee_name, b.quantity, b.total_price_kobo, b.status, b.user_id
+    FROM bookings b
+    JOIN tiers t ON t.id = b.tier_id
+    JOIN events e ON e.id = b.event_id
+`;
+
 class SqliteStore {
     constructor(filename = ':memory:') {
         if (filename !== ':memory:') {
@@ -48,6 +58,7 @@ class SqliteStore {
     close() {
         this.db.close();
     }
+
     // Schema changes are numbered. PRAGMA user_version remembers which ones this file has.
     migrate() {
         const { user_version: version } = this.db.prepare('PRAGMA user_version').get();
@@ -65,6 +76,183 @@ class SqliteStore {
         ALTER TABLE bookings ADD COLUMN user_id INTEGER REFERENCES users (id);
         PRAGMA user_version = 2;
       `);
+        });
+    }
+
+    // Runs fn as one unit: all of its changes happen, or none of them do.
+    transaction(fn) {
+        this.db.exec('BEGIN');
+        try {
+            const result = fn();
+            this.db.exec('COMMIT');
+            return result;
+        } catch (error) {
+            this.db.exec('ROLLBACK');
+            throw error;
+        }
+    }
+
+    readEvent(row) {
+        const tiers = this.db
+            .prepare(
+                'SELECT name, price_kobo, capacity, seats_sold FROM tiers WHERE event_id = ? ORDER BY id',
+            )
+            .all(row.id);
+        return {
+            id: row.id,
+            name: row.name,
+            city: row.city,
+            date: row.date,
+            published: row.published === 1,
+            organizerId: row.organizer_id,
+            tiers: tiers.map((tier) => ({
+                name: tier.name,
+                priceKobo: tier.price_kobo,
+                capacity: tier.capacity,
+                seatsSold: tier.seats_sold,
+            })),
+        };
+    }
+
+    readBooking(row) {
+        return {
+            reference: row.reference,
+            eventId: row.event_id,
+            eventName: row.event_name,
+            tierName: row.tier_name,
+            attendeeName: row.attendee_name,
+            quantity: row.quantity,
+            totalPriceKobo: row.total_price_kobo,
+            status: row.status,
+            userId: row.user_id,
+        };
+    }
+
+    async createEvent(event, organizerId = null) {
+        return this.transaction(() => {
+            const result = this.db
+                .prepare('INSERT INTO events (name, city, date, organizer_id) VALUES (?, ?, ?, ?)')
+                .run(event.name, event.city, event.date, organizerId);
+            const eventId = Number(result.lastInsertRowid);
+            const insertTier = this.db.prepare(
+                'INSERT INTO tiers (event_id, name, price_kobo, capacity) VALUES (?, ?, ?, ?)',
+            );
+            for (const tier of event.tiers) {
+                insertTier.run(eventId, tier.name, tier.priceKobo, tier.capacity);
+            }
+            return eventId;
+        });
+    }
+
+    async getEvent(eventId) {
+        const row = this.db.prepare(`${EVENT_SELECT} WHERE id = ?`).get(eventId);
+        return row ? this.readEvent(row) : null;
+    }
+
+    async listEvents() {
+        const rows = this.db.prepare(`${EVENT_SELECT} ORDER BY id`).all();
+        return rows.map((row) => this.readEvent(row));
+    }
+
+    async listEventsByOrganizer(organizerId) {
+        const rows = this.db.prepare(`${EVENT_SELECT} WHERE organizer_id = ? ORDER BY id`).all(organizerId);
+        return rows.map((row) => this.readEvent(row));
+    }
+
+    async updateEvent(eventId, { name, city, date }) {
+        const result = this.db
+            .prepare('UPDATE events SET name = ?, city = ?, date = ? WHERE id = ?')
+            .run(name, city, date, eventId);
+        return result.changes === 1;
+    }
+
+    async publishEvent(eventId) {
+        const result = this.db.prepare('UPDATE events SET published = 1 WHERE id = ?').run(eventId);
+        return result.changes === 1;
+    }
+
+    // Reserve the seats AND record the booking as one unit.
+    async createBooking({ eventId, tierName, attendeeName, quantity, userId = null }) {
+        return this.transaction(() => {
+            const tier = this.db
+                .prepare('SELECT id, price_kobo FROM tiers WHERE event_id = ? AND name = ?')
+                .get(eventId, tierName);
+            if (!tier) return { outcome: 'no_tier' };
+
+            // THE FIX FOR OVERSELLING: check and reserve in ONE statement.
+            const reserved = this.db
+                .prepare(
+                    'UPDATE tiers SET seats_sold = seats_sold + ? WHERE id = ? AND seats_sold + ? <= capacity',
+                )
+                .run(quantity, tier.id, quantity);
+            if (reserved.changes !== 1) {
+                const row = this.db
+                    .prepare('SELECT capacity - seats_sold AS remaining FROM tiers WHERE id = ?')
+                    .get(tier.id);
+                return { outcome: 'sold_out', seatsAvailable: row.remaining };
+            }
+
+            const next = this.db.prepare('SELECT COALESCE(MAX(id), 0) + 1 AS n FROM bookings').get().n;
+            const reference = `TKT-${String(next).padStart(6, '0')}`;
+            const totalPriceKobo = tier.price_kobo * quantity;
+            this.db
+                .prepare(
+                    `INSERT INTO bookings
+             (id, reference, event_id, tier_id, attendee_name, quantity, total_price_kobo, status, user_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+                )
+                .run(next, reference, eventId, tier.id, attendeeName, quantity, totalPriceKobo, userId);
+
+            return {
+                outcome: 'ok',
+                booking: {
+                    reference,
+                    eventId,
+                    tierName,
+                    attendeeName,
+                    quantity,
+                    totalPriceKobo,
+                    status: 'pending',
+                    userId,
+                },
+            };
+        });
+    }
+
+    async getBooking(eventId, reference) {
+        const row = this.db
+            .prepare(`${BOOKING_SELECT} WHERE b.event_id = ? AND b.reference = ?`)
+            .get(eventId, reference);
+        return row ? this.readBooking(row) : null;
+    }
+
+    async listBookingsForUser(userId) {
+        const rows = this.db.prepare(`${BOOKING_SELECT} WHERE b.user_id = ? ORDER BY b.id`).all(userId);
+        return rows.map((row) => this.readBooking(row));
+    }
+
+    async listBookingsForEvent(eventId) {
+        const rows = this.db.prepare(`${BOOKING_SELECT} WHERE b.event_id = ? ORDER BY b.id`).all(eventId);
+        return rows.map((row) => this.readBooking(row));
+    }
+
+    // Compare-and-swap: the change only happens if the booking is STILL in `from`.
+    async changeBookingStatus(reference, from, to, { releaseSeats = false } = {}) {
+        return this.transaction(() => {
+            const booking = this.db
+                .prepare('SELECT tier_id, quantity FROM bookings WHERE reference = ? AND status = ?')
+                .get(reference, from);
+            if (!booking) return { changed: false, seatsReleased: 0 };
+
+            this.db
+                .prepare('UPDATE bookings SET status = ? WHERE reference = ? AND status = ?')
+                .run(to, reference, from);
+            if (releaseSeats) {
+                this.db
+                    .prepare('UPDATE tiers SET seats_sold = seats_sold - ? WHERE id = ?')
+                    .run(booking.quantity, booking.tier_id);
+            }
+            return { changed: true, seatsReleased: releaseSeats ? booking.quantity : 0 };
         });
     }
 
@@ -97,159 +285,8 @@ class SqliteStore {
     }
 
     async getUser(id) {
-        const row = this.db
-            .prepare('SELECT id, email, name, role FROM users WHERE id = ?')
-            .get(id);
+        const row = this.db.prepare('SELECT id, email, name, role FROM users WHERE id = ?').get(id);
         return row ? { id: row.id, email: row.email, name: row.name, role: row.role } : null;
-    }
-
-    // Runs fn as one unit: all of its changes happen, or none of them do.
-    transaction(fn) {
-        this.db.exec('BEGIN');
-        try {
-            const result = fn();
-            this.db.exec('COMMIT');
-            return result;
-        } catch (error) {
-            this.db.exec('ROLLBACK');
-            throw error;
-        }
-    }
-
-    readEvent(row) {
-        const tiers = this.db
-            .prepare(
-                'SELECT name, price_kobo, capacity, seats_sold FROM tiers WHERE event_id = ? ORDER BY id',
-            )
-            .all(row.id);
-        return {
-            id: row.id,
-            name: row.name,
-            city: row.city,
-            date: row.date,
-            published: row.published === 1,
-            tiers: tiers.map((tier) => ({
-                name: tier.name,
-                priceKobo: tier.price_kobo,
-                capacity: tier.capacity,
-                seatsSold: tier.seats_sold,
-            })),
-        };
-    }
-
-    async createEvent(event) {
-        return this.transaction(() => {
-            const result = this.db
-                .prepare('INSERT INTO events (name, city, date) VALUES (?, ?, ?)')
-                .run(event.name, event.city, event.date);
-            const eventId = Number(result.lastInsertRowid);
-            const insertTier = this.db.prepare(
-                'INSERT INTO tiers (event_id, name, price_kobo, capacity) VALUES (?, ?, ?, ?)',
-            );
-            for (const tier of event.tiers) {
-                insertTier.run(eventId, tier.name, tier.priceKobo, tier.capacity);
-            }
-            return eventId;
-        });
-    }
-
-    async getEvent(eventId) {
-        const row = this.db
-            .prepare('SELECT id, name, city, date, published FROM events WHERE id = ?')
-            .get(eventId);
-        return row ? this.readEvent(row) : null;
-    }
-
-    async listEvents() {
-        const rows = this.db
-            .prepare('SELECT id, name, city, date, published FROM events ORDER BY id')
-            .all();
-        return rows.map((row) => this.readEvent(row));
-    }
-
-    async publishEvent(eventId) {
-        const result = this.db.prepare('UPDATE events SET published = 1 WHERE id = ?').run(eventId);
-        return result.changes === 1;
-    }
-
-    // Reserve the seats AND record the booking as one unit.
-    async createBooking({ eventId, tierName, attendeeName, quantity }) {
-        return this.transaction(() => {
-            const tier = this.db
-                .prepare('SELECT id, price_kobo FROM tiers WHERE event_id = ? AND name = ?')
-                .get(eventId, tierName);
-            if (!tier) return { outcome: 'no_tier' };
-
-            // THE FIX FOR OVERSELLING: check and reserve in ONE statement.
-            const reserved = this.db
-                .prepare(
-                    'UPDATE tiers SET seats_sold = seats_sold + ? WHERE id = ? AND seats_sold + ? <= capacity',
-                )
-                .run(quantity, tier.id, quantity);
-            if (reserved.changes !== 1) {
-                const row = this.db
-                    .prepare('SELECT capacity - seats_sold AS remaining FROM tiers WHERE id = ?')
-                    .get(tier.id);
-                return { outcome: 'sold_out', seatsAvailable: row.remaining };
-            }
-
-            const next = this.db.prepare('SELECT COALESCE(MAX(id), 0) + 1 AS n FROM bookings').get().n;
-            const reference = `TKT-${String(next).padStart(6, '0')}`;
-            const totalPriceKobo = tier.price_kobo * quantity;
-            this.db
-                .prepare(
-                    `INSERT INTO bookings
-             (id, reference, event_id, tier_id, attendee_name, quantity, total_price_kobo, status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`,
-                )
-                .run(next, reference, eventId, tier.id, attendeeName, quantity, totalPriceKobo);
-
-            return {
-                outcome: 'ok',
-                booking: { reference, eventId, tierName, attendeeName, quantity, totalPriceKobo, status: 'pending' },
-            };
-        });
-    }
-
-    async getBooking(eventId, reference) {
-        const row = this.db
-            .prepare(
-                `SELECT b.reference, b.event_id, t.name AS tier_name, b.attendee_name,
-                b.quantity, b.total_price_kobo, b.status
-           FROM bookings b JOIN tiers t ON t.id = b.tier_id
-          WHERE b.event_id = ? AND b.reference = ?`,
-            )
-            .get(eventId, reference);
-        if (!row) return null;
-        return {
-            reference: row.reference,
-            eventId: row.event_id,
-            tierName: row.tier_name,
-            attendeeName: row.attendee_name,
-            quantity: row.quantity,
-            totalPriceKobo: row.total_price_kobo,
-            status: row.status,
-        };
-    }
-
-    // Compare-and-swap: the change only happens if the booking is STILL in `from`.
-    async changeBookingStatus(reference, from, to, { releaseSeats = false } = {}) {
-        return this.transaction(() => {
-            const booking = this.db
-                .prepare('SELECT tier_id, quantity FROM bookings WHERE reference = ? AND status = ?')
-                .get(reference, from);
-            if (!booking) return { changed: false, seatsReleased: 0 };
-
-            this.db
-                .prepare('UPDATE bookings SET status = ? WHERE reference = ? AND status = ?')
-                .run(to, reference, from);
-            if (releaseSeats) {
-                this.db
-                    .prepare('UPDATE tiers SET seats_sold = seats_sold - ? WHERE id = ?')
-                    .run(booking.quantity, booking.tier_id);
-            }
-            return { changed: true, seatsReleased: releaseSeats ? booking.quantity : 0 };
-        });
     }
 }
 
