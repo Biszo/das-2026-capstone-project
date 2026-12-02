@@ -1,19 +1,48 @@
-import { listEvents } from './api.js';
+import { currentUser, logout, restoreSession, listEvents } from './api.js';
 import { el, formatMoney, formatDate } from './dom.js';
 import { showEvent } from './event-page.js';
 import { showCheckout, stopCheckoutTimer } from './checkout-page.js';
+import { showLogin, showSignup } from './auth-page.js';
 
 const main = document.getElementById('main');
+const nav = document.getElementById('nav');
 
 const lowestPrice = (event) => Math.min(...event.tiers.map((tier) => tier.priceKobo));
 const isSoldOut = (event) => event.tiers.every((tier) => tier.seatsAvailable === 0);
+
+function renderNav() {
+    const user = currentUser();
+    const items = [el('a', { href: '#/' }, 'Events')];
+    if (!user) {
+        items.push(el('a', { href: '#/login' }, 'Log in'), el('a', { href: '#/signup' }, 'Sign up'));
+    } else {
+        if (user.role === 'attendee') items.push(el('a', { href: '#/tickets' }, 'My tickets'));
+        if (user.role === 'organizer') items.push(el('a', { href: '#/organizer' }, 'My events'));
+        items.push(
+            el('span', { class: 'who' }, `Signed in as ${user.name} (${user.role})`),
+            el(
+                'button',
+                {
+                    type: 'button',
+                    class: 'secondary',
+                    onclick: () => {
+                        logout();
+                        location.hash = '#/';
+                    },
+                },
+                'Log out',
+            ),
+        );
+    }
+    nav.replaceChildren(...items);
+}
 
 function eventCard(event) {
     return el(
         'li',
         { class: 'card' },
         el('h3', {}, el('a', { href: `#/events/${event.id}` }, event.name)),
-        el('p', {}, `${event.city} · ${formatDate(event.date)}`),
+        el('p', {}, `${event.city || 'Location to be announced'} · ${formatDate(event.date)}`),
         el('p', {}, `From ${formatMoney(lowestPrice(event))}`),
         isSoldOut(event) ? el('p', { class: 'badge badge-soldout' }, 'Sold out') : null,
     );
@@ -80,14 +109,48 @@ function filterForm(cities, onChange) {
     return form;
 }
 
+async function showEvents() {
+    main.replaceChildren(el('p', { role: 'status' }, 'Loading events…'));
+    const everything = await listEvents();
+    const cities = [...new Set(everything.map((event) => event.city).filter(Boolean))].sort();
+
+    const results = el('ul', { class: 'event-list' });
+    const status = el('p', { role: 'status', class: 'status' });
+    let latest = 0;
+
+    async function refresh(query) {
+        latest += 1;
+        const ticket = latest;
+        try {
+            const events = await listEvents(query);
+            if (ticket !== latest) return; // a newer search has already started
+            results.replaceChildren(...events.map(eventCard));
+            status.textContent =
+                events.length === 0 ? 'No events match your search.' : `${events.length} event(s) found.`;
+        } catch (error) {
+            status.textContent = error.message;
+        }
+    }
+
+    main.replaceChildren(
+        el('h2', {}, 'Upcoming events'),
+        filterForm(cities, refresh),
+        status,
+        results,
+    );
+    await refresh({});
+}
+
 async function route() {
     stopCheckoutTimer();
     const hash = location.hash;
     try {
         const eventMatch = /^#\/events\/([\w-]+)$/.exec(hash);
-        const checkoutMatch = /^#\/checkout\/([\w-]+)$/.exec(hash);
+        const checkoutMatch = /^#\/checkout\/([\w-]+)\/([\w-]+)$/.exec(hash);
         if (eventMatch) await showEvent(main, eventMatch[1]);
-        else if (checkoutMatch) await showCheckout(main, checkoutMatch[1]);
+        else if (checkoutMatch) await showCheckout(main, checkoutMatch[1], checkoutMatch[2]);
+        else if (hash === '#/login') showLogin(main);
+        else if (hash === '#/signup') showSignup(main);
         else await showEvents();
     } catch (error) {
         main.replaceChildren(
@@ -98,5 +161,9 @@ async function route() {
     main.focus();
 }
 
+window.addEventListener('session-changed', renderNav);
 window.addEventListener('hashchange', route);
-route();
+restoreSession().finally(() => {
+    renderNav();
+    route();
+});
