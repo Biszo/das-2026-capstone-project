@@ -42,7 +42,11 @@ function serveStatic(pathname, res) {
 
 // Joins the booking services and the accounts into one object the router can call.
 function createApp(store, options = {}) {
-    const services = createServices(store, { processPayment: options.processPayment });
+    const services = createServices(store, {
+        processPayment: options.processPayment,
+        now: options.now,
+        holdMs: options.holdMs,
+    });
     const accounts = createAccounts(store, { secret: options.secret, now: options.now });
     return { ...services, ...accounts };
 }
@@ -74,15 +78,29 @@ function createServer(api = createApp(new SqliteStore())) {
     return http.createServer(createHandler(api));
 }
 
+// The scheduled job: every few seconds, give back the seats of reservations that ran out of
+// time. Every request also does this first, so the job only keeps things tidy.
+function startExpiryJob(api, everyMs = 15_000) {
+    const timer = setInterval(() => {
+        api.expireHolds().catch((error) => console.error('Expiry job failed:', error));
+    }, everyMs);
+    timer.unref(); // the job never keeps the program alive on its own
+    return timer;
+}
+
 if (require.main === module) {
     const port = Number(process.env.PORT) || 3000;
     const dataDir = path.join(__dirname, '..', 'data');
     const file = process.env.DATABASE_FILE || path.join(dataDir, 'ticketing.db');
     const secret = loadSecret(path.join(dataDir, 'token-secret'));
-    createServer(createApp(new SqliteStore(file), { secret })).listen(port, () => {
+    // HOLD_SECONDS is only for trying expiry by hand. Normally a hold lasts 10 minutes.
+    const holdMs = Number(process.env.HOLD_SECONDS) > 0 ? Number(process.env.HOLD_SECONDS) * 1000 : undefined;
+    const api = createApp(new SqliteStore(file), { secret, holdMs });
+    createServer(api).listen(port, () => {
         console.log(`Server running at http://localhost:${port}`);
         console.log(`Data is stored in ${file}`);
+        startExpiryJob(api);
     });
 }
 
-module.exports = { createServer, createApp };
+module.exports = { createServer, createApp, startExpiryJob };

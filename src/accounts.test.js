@@ -131,5 +131,5 @@ test('the role comes from the database, not from the token', async () => {
 
 test('a fresh database is at schema version 2', () => {
     const { store } = setup();
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 2);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 3);
 });

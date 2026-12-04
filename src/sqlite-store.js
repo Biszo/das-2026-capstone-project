@@ -38,7 +38,7 @@ const EVENT_SELECT = 'SELECT id, name, city, date, published, organizer_id FROM 
 
 const BOOKING_SELECT = `
   SELECT b.reference, b.event_id, e.name AS event_name, t.name AS tier_name,
-         b.attendee_name, b.quantity, b.total_price_kobo, b.status, b.user_id
+         b.attendee_name, b.quantity, b.total_price_kobo, b.status, b.user_id, b.expires_at
     FROM bookings b
     JOIN tiers t ON t.id = b.tier_id
     JOIN events e ON e.id = b.event_id
@@ -62,20 +62,31 @@ class SqliteStore {
     // Schema changes are numbered. PRAGMA user_version remembers which ones this file has.
     migrate() {
         const { user_version: version } = this.db.prepare('PRAGMA user_version').get();
-        if (version >= 2) return;
+        if (version >= 3) return;
         this.transaction(() => {
-            this.db.exec(`
-        CREATE TABLE IF NOT EXISTS users (
-          id INTEGER PRIMARY KEY,
-          email TEXT NOT NULL UNIQUE,
-          name TEXT NOT NULL,
-          password_hash TEXT NOT NULL,
-          role TEXT NOT NULL CHECK (role IN ('organizer', 'attendee', 'staff'))
-        );
-        ALTER TABLE events ADD COLUMN organizer_id INTEGER REFERENCES users (id);
-        ALTER TABLE bookings ADD COLUMN user_id INTEGER REFERENCES users (id);
-        PRAGMA user_version = 2;
-      `);
+            if (version < 2) {
+                this.db.exec(`
+          CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL CHECK (role IN ('organizer', 'attendee', 'staff'))
+          );
+          ALTER TABLE events ADD COLUMN organizer_id INTEGER REFERENCES users (id);
+          ALTER TABLE bookings ADD COLUMN user_id INTEGER REFERENCES users (id);
+        `);
+            }
+            if (version < 3) {
+                // Bookings that are already waiting for payment get 10 minutes from now.
+                this.db.exec(`
+          ALTER TABLE bookings ADD COLUMN expires_at INTEGER;
+          UPDATE bookings
+             SET expires_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000 + 600000
+           WHERE status = 'pending';
+        `);
+            }
+            this.db.exec('PRAGMA user_version = 3');
         });
     }
 
@@ -125,6 +136,7 @@ class SqliteStore {
             totalPriceKobo: row.total_price_kobo,
             status: row.status,
             userId: row.user_id,
+            expiresAt: row.expires_at,
         };
     }
 
@@ -172,7 +184,7 @@ class SqliteStore {
     }
 
     // Reserve the seats AND record the booking as one unit.
-    async createBooking({ eventId, tierName, attendeeName, quantity, userId = null }) {
+    async createBooking({ eventId, tierName, attendeeName, quantity, userId = null, expiresAt = null }) {
         return this.transaction(() => {
             const tier = this.db
                 .prepare('SELECT id, price_kobo FROM tiers WHERE event_id = ? AND name = ?')
@@ -198,10 +210,11 @@ class SqliteStore {
             this.db
                 .prepare(
                     `INSERT INTO bookings
-             (id, reference, event_id, tier_id, attendee_name, quantity, total_price_kobo, status, user_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+             (id, reference, event_id, tier_id, attendee_name, quantity, total_price_kobo,
+              status, user_id, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
                 )
-                .run(next, reference, eventId, tier.id, attendeeName, quantity, totalPriceKobo, userId);
+                .run(next, reference, eventId, tier.id, attendeeName, quantity, totalPriceKobo, userId, expiresAt);
 
             return {
                 outcome: 'ok',
@@ -214,6 +227,7 @@ class SqliteStore {
                     totalPriceKobo,
                     status: 'pending',
                     userId,
+                    expiresAt,
                 },
             };
         });
@@ -253,6 +267,32 @@ class SqliteStore {
                     .run(booking.quantity, booking.tier_id);
             }
             return { changed: true, seatsReleased: releaseSeats ? booking.quantity : 0 };
+        });
+    }
+
+    // Gives back the seats of every unpaid booking whose time has run out (at or before `now`).
+    // A booking is only expired if it is STILL pending, and its seats are released in the same
+    // transaction, so the seats of one booking can never be released twice.
+    async expireHolds(now) {
+        return this.transaction(() => {
+            const due = this.db
+                .prepare(
+                    `SELECT reference, tier_id, quantity FROM bookings
+            WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at <= ?`,
+                )
+                .all(now);
+            const markExpired = this.db.prepare(
+                "UPDATE bookings SET status = 'expired' WHERE reference = ? AND status = 'pending'",
+            );
+            const release = this.db.prepare('UPDATE tiers SET seats_sold = seats_sold - ? WHERE id = ?');
+            let expired = 0;
+            for (const booking of due) {
+                if (markExpired.run(booking.reference).changes === 1) {
+                    release.run(booking.quantity, booking.tier_id);
+                    expired += 1;
+                }
+            }
+            return expired;
         });
     }
 

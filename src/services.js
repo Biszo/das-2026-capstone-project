@@ -119,8 +119,21 @@ function presentBooking(booking) {
     return { ...visible, eventId: `evt_${booking.eventId}` };
 }
 
+const DEFAULT_HOLD_MS = 10 * 60 * 1000;
+
 function createServices(store, options = {}) {
     const processPayment = options.processPayment || mockPayment;
+    // The clock is passed in, so tests can move time by hand instead of waiting.
+    const now = options.now || (() => Date.now());
+    const holdMs = options.holdMs ?? DEFAULT_HOLD_MS;
+
+    // Gives back the seats of unpaid bookings whose time has run out.
+    const sweep = () => store.expireHolds(now());
+    // Every request starts by doing that, so nobody ever sees seats that should be free.
+    const fresh = (fn) => async (...args) => {
+        await sweep();
+        return fn(...args);
+    };
 
     async function requireEvent(eventId) {
         const event = await store.getEvent(parseEventId(eventId));
@@ -236,6 +249,7 @@ function createServices(store, options = {}) {
             attendeeName: body.attendeeName.trim(),
             quantity: body.quantity,
             userId: actor.id,
+            expiresAt: now() + holdMs,
         });
         if (result.outcome === 'no_tier') {
             throw new ApiError(404, 'NOT_FOUND', `Ticket tier "${body.tierName}" was not found.`);
@@ -272,6 +286,9 @@ function createServices(store, options = {}) {
         requireLogin(actor);
         const event = await requireEvent(eventId);
         const booking = await findAccessibleBooking(actor, event, reference, { ownerOnly: true });
+        if (booking.status === 'expired') {
+            throw new ApiError(409, 'HOLD_EXPIRED', 'Your reservation ran out of time. Please start again.');
+        }
         const cardNumber = (input || {}).cardNumber;
         if (typeof cardNumber !== 'string' || !/^\d{16}$/.test(cardNumber)) {
             throw new ApiError(400, 'VALIDATION', 'cardNumber must be 16 digits.');
@@ -317,18 +334,20 @@ function createServices(store, options = {}) {
     }
 
     return {
-        createEvent: guarded(createEventDraft),
-        updateEvent: guarded(updateEvent),
-        publishEvent: guarded(publishEvent),
-        getEvent: guarded(getEvent),
-        listEvents: guarded(listEvents),
-        listMyEvents: guarded(listMyEvents),
-        createBooking: guarded(createBooking),
-        getBooking: guarded(getBooking),
-        listMyBookings: guarded(listMyBookings),
-        listEventBookings: guarded(listEventBookings),
-        payBooking: guarded(payBooking),
-        cancelBooking: guarded(cancelBooking),
+        createEvent: guarded(fresh(createEventDraft)),
+        updateEvent: guarded(fresh(updateEvent)),
+        publishEvent: guarded(fresh(publishEvent)),
+        getEvent: guarded(fresh(getEvent)),
+        listEvents: guarded(fresh(listEvents)),
+        listMyEvents: guarded(fresh(listMyEvents)),
+        createBooking: guarded(fresh(createBooking)),
+        getBooking: guarded(fresh(getBooking)),
+        listMyBookings: guarded(fresh(listMyBookings)),
+        listEventBookings: guarded(fresh(listEventBookings)),
+        payBooking: guarded(fresh(payBooking)),
+        cancelBooking: guarded(fresh(cancelBooking)),
+        // Used by the scheduled job. Returns how many bookings expired.
+        expireHolds: guarded(sweep),
     };
 }
 
