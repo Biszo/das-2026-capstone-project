@@ -122,8 +122,31 @@ export async function login({ email, password }) {
 
 export const listEvents = (query = {}) => request('GET', '/events', { query });
 export const getEvent = (eventId) => request('GET', `/events/${eventId}`);
-export const createBooking = (eventId, details) =>
-    request('POST', `/events/${eventId}/bookings`, { body: details });
+
+// The server does not expire unpaid reservations yet (that arrives in Build 8), so for
+// now the 10 minute countdown is kept by the browser. Open the site with ?hold=15 to test.
+const holdSeconds = Number(new URLSearchParams(location.search).get('hold')) || 600;
+const holdKey = (reference) => `hold-${reference}`;
+
+export async function createBooking(eventId, details) {
+    const booking = await request('POST', `/events/${eventId}/bookings`, { body: details });
+    try {
+        sessionStorage.setItem(holdKey(booking.reference), String(Date.now() + holdSeconds * 1000));
+    } catch {
+        // Without storage the checkout page simply shows no clock.
+    }
+    return booking;
+}
+
+export function holdDeadline(reference) {
+    try {
+        const value = Number(sessionStorage.getItem(holdKey(reference)));
+        return value > 0 ? value : null;
+    } catch {
+        return null;
+    }
+}
+
 export const getBooking = (eventId, reference) =>
     request('GET', `/events/${eventId}/bookings/${reference}`);
 export const payBooking = (eventId, reference, card) =>

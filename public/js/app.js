@@ -2,7 +2,9 @@ import { currentUser, logout, restoreSession, listEvents } from './api.js';
 import { el, formatMoney, formatDate } from './dom.js';
 import { showEvent } from './event-page.js';
 import { showCheckout, stopCheckoutTimer } from './checkout-page.js';
-import { showLogin, showSignup } from './auth-page.js';
+import { showLogin, showSignup, rememberReturnTo } from './auth-page.js';
+import { showTickets } from './tickets-page.js';
+import { showOrganizer } from './organizer-page.js';
 
 const main = document.getElementById('main');
 const nav = document.getElementById('nav');
@@ -149,10 +151,18 @@ async function route() {
         const checkoutMatch = /^#\/checkout\/([\w-]+)\/([\w-]+)$/.exec(hash);
         if (eventMatch) await showEvent(main, eventMatch[1]);
         else if (checkoutMatch) await showCheckout(main, checkoutMatch[1], checkoutMatch[2]);
+        else if (hash === '#/tickets') await showTickets(main);
+        else if (hash === '#/organizer') await showOrganizer(main);
         else if (hash === '#/login') showLogin(main);
         else if (hash === '#/signup') showSignup(main);
         else await showEvents();
     } catch (error) {
+        // A private page without a login sends you to log in, then brings you back.
+        if (error.status === 401 && /^#\/(checkout|tickets|organizer)/.test(hash)) {
+            rememberReturnTo(hash);
+            location.hash = '#/login';
+            return;
+        }
         main.replaceChildren(
             el('p', { role: 'alert', class: 'error' }, error.message),
             el('p', {}, el('a', { href: '#/' }, '← All events')),
