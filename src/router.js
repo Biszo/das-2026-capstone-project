@@ -74,6 +74,8 @@ const ROUTES = [
         api.payBooking(c.actor, eventId, reference, c.body)),
     route('POST', '/events/:eventId/bookings/:reference/cancel', (api, [eventId, reference], c) =>
         api.cancelBooking(c.actor, eventId, reference)),
+    route('GET', '/events/:eventId/bookings/:reference/cancellation', (api, [eventId, reference], c) =>
+        api.quoteCancellation(c.actor, eventId, reference)),
 ];
 
 function findRoute(method, pathname) {

@@ -4,6 +4,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 
+// Bump this whenever migrate() gets a new step. Tests read it from here.
+const SCHEMA_VERSION = 4;
+
 // CHECK rules make the database itself refuse bad data, even if our code has a bug.
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS events (
@@ -38,7 +41,8 @@ const EVENT_SELECT = 'SELECT id, name, city, date, published, organizer_id FROM 
 
 const BOOKING_SELECT = `
   SELECT b.reference, b.event_id, e.name AS event_name, t.name AS tier_name,
-         b.attendee_name, b.quantity, b.total_price_kobo, b.status, b.user_id, b.expires_at
+         b.attendee_name, b.quantity, b.total_price_kobo, b.status, b.user_id,
+         b.expires_at, b.refund_kobo
     FROM bookings b
     JOIN tiers t ON t.id = b.tier_id
     JOIN events e ON e.id = b.event_id
@@ -62,7 +66,7 @@ class SqliteStore {
     // Schema changes are numbered. PRAGMA user_version remembers which ones this file has.
     migrate() {
         const { user_version: version } = this.db.prepare('PRAGMA user_version').get();
-        if (version >= 3) return;
+        if (version >= SCHEMA_VERSION) return;
         this.transaction(() => {
             if (version < 2) {
                 this.db.exec(`
@@ -86,7 +90,11 @@ class SqliteStore {
            WHERE status = 'pending';
         `);
             }
-            this.db.exec('PRAGMA user_version = 3');
+            if (version < 4) {
+                // How much money went back to the buyer when the booking was cancelled.
+                this.db.exec('ALTER TABLE bookings ADD COLUMN refund_kobo INTEGER');
+            }
+            this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
         });
     }
 
@@ -137,6 +145,7 @@ class SqliteStore {
             status: row.status,
             userId: row.user_id,
             expiresAt: row.expires_at,
+            refundKobo: row.refund_kobo,
         };
     }
 
@@ -228,6 +237,7 @@ class SqliteStore {
                     status: 'pending',
                     userId,
                     expiresAt,
+                    refundKobo: null,
                 },
             };
         });
@@ -250,8 +260,10 @@ class SqliteStore {
         return rows.map((row) => this.readBooking(row));
     }
 
-    // Compare-and-swap: the change only happens if the booking is STILL in `from`.
-    async changeBookingStatus(reference, from, to, { releaseSeats = false } = {}) {
+    // Compare-and-swap: the change only happens if the booking is STILL in `from`, so a
+    // second attempt finds nothing to do and the seats can never be released twice.
+    // refundKobo, when given, is recorded in the same step.
+    async changeBookingStatus(reference, from, to, { releaseSeats = false, refundKobo = null } = {}) {
         return this.transaction(() => {
             const booking = this.db
                 .prepare('SELECT tier_id, quantity FROM bookings WHERE reference = ? AND status = ?')
@@ -259,8 +271,11 @@ class SqliteStore {
             if (!booking) return { changed: false, seatsReleased: 0 };
 
             this.db
-                .prepare('UPDATE bookings SET status = ? WHERE reference = ? AND status = ?')
-                .run(to, reference, from);
+                .prepare(
+                    `UPDATE bookings SET status = ?, refund_kobo = COALESCE(?, refund_kobo)
+            WHERE reference = ? AND status = ?`,
+                )
+                .run(to, refundKobo, reference, from);
             if (releaseSeats) {
                 this.db
                     .prepare('UPDATE tiers SET seats_sold = seats_sold - ? WHERE id = ?')
@@ -330,4 +345,4 @@ class SqliteStore {
     }
 }
 
-module.exports = { SqliteStore };
+module.exports = { SqliteStore, SCHEMA_VERSION };

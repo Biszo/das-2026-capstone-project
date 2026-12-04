@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { SqliteStore } = require('./sqlite-store');
+const { SqliteStore, SCHEMA_VERSION } = require('./sqlite-store');
 const { createAccounts } = require('./accounts');
 const { createToken } = require('./auth');
 
@@ -131,5 +131,5 @@ test('the role comes from the database, not from the token', async () => {
 
 test('a fresh database is at schema version 2', () => {
     const { store } = setup();
-    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 3);
+    assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
 });

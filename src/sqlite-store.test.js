@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { SqliteStore } = require('./sqlite-store');
+const { SqliteStore, SCHEMA_VERSION } = require('./sqlite-store');
 
 function sampleEvent(overrides = {}) {
     return {

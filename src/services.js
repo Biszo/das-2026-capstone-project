@@ -4,6 +4,7 @@ const { createEvent } = require('./event');
 const { searchEvents } = require('./search');
 const { sortEvents } = require('./sort');
 const { nextState, InvalidTransitionError } = require('./booking-state');
+const { refundFor } = require('./refund-policy');
 
 class ApiError extends Error {
     constructor(status, code, message) {
@@ -309,20 +310,52 @@ function createServices(store, options = {}) {
         return presentBooking(await store.getBooking(event.id, reference));
     }
 
+    // What would cancelling give back? Changes nothing: the website shows this before asking
+    // the person to confirm.
+    async function quoteCancellation(actor, eventId, reference) {
+        requireLogin(actor);
+        const event = await requireEvent(eventId);
+        const booking = await findAccessibleBooking(actor, event, reference, { ownerOnly: true });
+        nextState(booking.status, 'cancel'); // refuses bookings that cannot be cancelled at all
+        if (booking.status === 'pending') {
+            return { allowed: true, percent: 0, refundKobo: 0, paid: false };
+        }
+        const quote = refundFor({
+            totalPriceKobo: booking.totalPriceKobo,
+            eventDate: event.date,
+            now: now(),
+        });
+        return { ...quote, paid: true };
+    }
+
     async function cancelBooking(actor, eventId, reference) {
         requireLogin(actor);
         const event = await requireEvent(eventId);
         const booking = await findAccessibleBooking(actor, event, reference, { ownerOnly: true });
-        if (booking.status === 'paid') {
-            throw new ApiError(
-                409,
-                'REFUND_REQUIRED',
-                'Paid bookings can only be cancelled once refunds exist (Build 8).',
-            );
-        }
         const target = nextState(booking.status, 'cancel');
+
+        let refundKobo = null;
+        if (booking.status === 'paid') {
+            const quote = refundFor({
+                totalPriceKobo: booking.totalPriceKobo,
+                eventDate: event.date,
+                now: now(),
+            });
+            if (!quote.allowed) {
+                throw new ApiError(
+                    409,
+                    'CANCELLATION_CLOSED',
+                    'This event has already started, so the booking can no longer be cancelled.',
+                );
+            }
+            refundKobo = quote.refundKobo;
+        }
+
+        // The status change, the refund amount and the seats all change in one step, and only
+        // if the booking is STILL in the state we checked. A second cancel finds nothing to do.
         const change = await store.changeBookingStatus(reference, booking.status, target, {
             releaseSeats: true,
+            refundKobo,
         });
         if (!change.changed) {
             throw new ApiError(409, 'INVALID_TRANSITION', 'The booking changed before it could be cancelled.');
@@ -330,6 +363,7 @@ function createServices(store, options = {}) {
         return {
             booking: presentBooking(await store.getBooking(event.id, reference)),
             seatsReleased: change.seatsReleased,
+            refundKobo: refundKobo ?? 0,
         };
     }
 
@@ -345,6 +379,7 @@ function createServices(store, options = {}) {
         listMyBookings: guarded(fresh(listMyBookings)),
         listEventBookings: guarded(fresh(listEventBookings)),
         payBooking: guarded(fresh(payBooking)),
+        quoteCancellation: guarded(fresh(quoteCancellation)),
         cancelBooking: guarded(fresh(cancelBooking)),
         // Used by the scheduled job. Returns how many bookings expired.
         expireHolds: guarded(sweep),

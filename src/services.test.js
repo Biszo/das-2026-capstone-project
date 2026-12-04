@@ -230,15 +230,14 @@ test('a cancelled booking cannot be paid and is never charged', async () => {
     assert.equal(charges, 0);
 });
 
-test('a paid booking cannot be cancelled yet', async () => {
-    const { services, olu, ada } = await world();
+test('a paid booking can be cancelled for a refund', async () => {
+    const { services, olu, ada } = await world({ now: () => Date.parse('2026-12-01') });
     const event = await published(services, olu);
     const { reference } = await services.createBooking(ada, event.id, seat);
     await services.payBooking(ada, event.id, reference, { cardNumber: GOOD_CARD });
-    await assert.rejects(
-        services.cancelBooking(ada, event.id, reference),
-        failsWith(409, 'REFUND_REQUIRED'),
-    );
+    const result = await services.cancelBooking(ada, event.id, reference);
+    assert.equal(result.booking.status, 'cancelled');
+    assert.equal(result.refundKobo, 500000);
 });
 
 test('booking more seats than remain gives 409 SOLD_OUT', async () => {
