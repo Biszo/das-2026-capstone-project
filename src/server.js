@@ -5,6 +5,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { SqliteStore } = require('./sqlite-store');
 const { createServices } = require('./services');
+const { createAccounts } = require('./accounts');
+const { loadSecret } = require('./auth');
 const { handleApi, isApiPath, sendJson } = require('./router');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
@@ -38,7 +40,14 @@ function serveStatic(pathname, res) {
     });
 }
 
-function createHandler(services) {
+// Joins the booking services and the accounts into one object the router can call.
+function createApp(store, options = {}) {
+    const services = createServices(store, { processPayment: options.processPayment });
+    const accounts = createAccounts(store, { secret: options.secret, now: options.now });
+    return { ...services, ...accounts };
+}
+
+function createHandler(api) {
     return function handleRequest(req, res) {
         let url;
         try {
@@ -48,7 +57,7 @@ function createHandler(services) {
         }
 
         if (isApiPath(url.pathname)) {
-            return handleApi(services, req, res, url);
+            return handleApi(api, req, res, url);
         }
         if (req.method !== 'GET') {
             return sendJson(res, 405, { error: { code: 'METHOD_NOT_ALLOWED', message: 'Use GET.' } });
@@ -60,19 +69,20 @@ function createHandler(services) {
     };
 }
 
-// The services are passed in (dependency injection), so tests can use a fresh store each time.
-function createServer(services = createServices(new SqliteStore())) {
-    return http.createServer(createHandler(services));
+// The app is passed in (dependency injection), so tests can use a fresh store each time.
+function createServer(api = createApp(new SqliteStore())) {
+    return http.createServer(createHandler(api));
 }
 
 if (require.main === module) {
     const port = Number(process.env.PORT) || 3000;
-    const file = process.env.DATABASE_FILE || path.join(__dirname, '..', 'data', 'ticketing.db');
-    const services = createServices(new SqliteStore(file));
-    createServer(services).listen(port, () => {
+    const dataDir = path.join(__dirname, '..', 'data');
+    const file = process.env.DATABASE_FILE || path.join(dataDir, 'ticketing.db');
+    const secret = loadSecret(path.join(dataDir, 'token-secret'));
+    createServer(createApp(new SqliteStore(file), { secret })).listen(port, () => {
         console.log(`Server running at http://localhost:${port}`);
         console.log(`Data is stored in ${file}`);
     });
 }
 
-module.exports = { createServer };
+module.exports = { createServer, createApp };

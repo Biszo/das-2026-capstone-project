@@ -3,9 +3,13 @@
 const { ApiError, toApiError } = require('./services');
 
 const MAX_BODY_BYTES = 100 * 1024;
+const BODY_METHODS = new Set(['POST', 'PATCH']);
 
 function sendJson(res, status, body) {
-    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.writeHead(status, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+    });
     res.end(JSON.stringify(body));
 }
 
@@ -40,24 +44,36 @@ function readJsonBody(req) {
     });
 }
 
-// A route is: method + path pattern + the service call to make + the success status.
-function route(method, pattern, handler, status = 200) {
+// A route is: method + path pattern + what to call + the success status.
+// With { auth: true } the route needs a logged-in user before anything else happens.
+function route(method, pattern, handler, status = 200, { auth = false } = {}) {
     const regex = new RegExp(`^${pattern.replace(/:[A-Za-z]+/g, '([^/]+)')}$`);
-    return { method, regex, handler, status };
+    return { method, regex, handler, status, auth };
 }
 
 const ROUTES = [
-    route('GET', '/events', (s, p, c) => s.listEvents(c.query)),
-    route('POST', '/events', (s, p, c) => s.createEvent(c.body), 201),
-    route('GET', '/events/:eventId', (s, [eventId]) => s.getEvent(eventId)),
-    route('POST', '/events/:eventId/publish', (s, [eventId]) => s.publishEvent(eventId)),
-    route('POST', '/events/:eventId/bookings', (s, [eventId], c) => s.createBooking(eventId, c.body), 201),
-    route('GET', '/events/:eventId/bookings/:reference', (s, [eventId, reference]) =>
-        s.getBooking(eventId, reference)),
-    route('POST', '/events/:eventId/bookings/:reference/pay', (s, [eventId, reference], c) =>
-        s.payBooking(eventId, reference, c.body)),
-    route('POST', '/events/:eventId/bookings/:reference/cancel', (s, [eventId, reference]) =>
-        s.cancelBooking(eventId, reference)),
+    route('POST', '/signup', (api, p, c) => api.signup(c.body), 201),
+    route('POST', '/login', (api, p, c) => api.login(c.body)),
+    route('GET', '/me', (api, p, c) => c.actor, 200, { auth: true }),
+    route('GET', '/me/bookings', (api, p, c) => api.listMyBookings(c.actor)),
+    route('GET', '/me/events', (api, p, c) => api.listMyEvents(c.actor)),
+    route('GET', '/events', (api, p, c) => api.listEvents(c.query)),
+    route('POST', '/events', (api, p, c) => api.createEvent(c.actor, c.body), 201),
+    route('GET', '/events/:eventId', (api, [eventId], c) => api.getEvent(c.actor, eventId)),
+    route('PATCH', '/events/:eventId', (api, [eventId], c) =>
+        api.updateEvent(c.actor, eventId, c.body)),
+    route('POST', '/events/:eventId/publish', (api, [eventId], c) =>
+        api.publishEvent(c.actor, eventId)),
+    route('GET', '/events/:eventId/bookings', (api, [eventId], c) =>
+        api.listEventBookings(c.actor, eventId)),
+    route('POST', '/events/:eventId/bookings', (api, [eventId], c) =>
+        api.createBooking(c.actor, eventId, c.body), 201),
+    route('GET', '/events/:eventId/bookings/:reference', (api, [eventId, reference], c) =>
+        api.getBooking(c.actor, eventId, reference)),
+    route('POST', '/events/:eventId/bookings/:reference/pay', (api, [eventId, reference], c) =>
+        api.payBooking(c.actor, eventId, reference, c.body)),
+    route('POST', '/events/:eventId/bookings/:reference/cancel', (api, [eventId, reference], c) =>
+        api.cancelBooking(c.actor, eventId, reference)),
 ];
 
 function findRoute(method, pathname) {
@@ -72,10 +88,28 @@ function findRoute(method, pathname) {
 }
 
 function isApiPath(pathname) {
-    return pathname === '/events' || pathname.startsWith('/events/');
+    return (
+        pathname === '/events' ||
+        pathname.startsWith('/events/') ||
+        pathname === '/signup' ||
+        pathname === '/login' ||
+        pathname === '/me' ||
+        pathname.startsWith('/me/')
+    );
 }
 
-async function handleApi(services, req, res, url) {
+// No header means a visitor who is not logged in. A header that is wrong is an error.
+function tokenFrom(req) {
+    const header = req.headers.authorization;
+    if (header === undefined) return null;
+    const match = /^Bearer (\S+)$/i.exec(header);
+    if (!match) {
+        throw new ApiError(401, 'UNAUTHENTICATED', 'Send your token as "Authorization: Bearer <token>".');
+    }
+    return match[1];
+}
+
+async function handleApi(api, req, res, url) {
     try {
         const found = findRoute(req.method, url.pathname);
         if (!found.route) {
@@ -84,9 +118,16 @@ async function handleApi(services, req, res, url) {
             }
             throw new ApiError(404, 'NOT_FOUND', 'No such API route.');
         }
-        const body = req.method === 'POST' ? await readJsonBody(req) : {};
+
+        const token = tokenFrom(req);
+        const actor = token ? await api.authenticate(token) : null;
+        if (found.route.auth && !actor) {
+            throw new ApiError(401, 'UNAUTHENTICATED', 'Please log in.');
+        }
+
+        const body = BODY_METHODS.has(req.method) ? await readJsonBody(req) : {};
         const query = Object.fromEntries(url.searchParams);
-        const result = await found.route.handler(services, found.params, { body, query });
+        const result = await found.route.handler(api, found.params, { actor, body, query });
         sendJson(res, found.route.status, result);
     } catch (error) {
         const apiError = toApiError(error);

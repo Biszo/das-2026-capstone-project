@@ -1,4 +1,4 @@
-import { getBooking, payBooking, cancelBooking } from './api.js';
+import { getBooking, payBooking, cancelBooking, holdDeadline } from './api.js';
 import { el, formatMoney } from './dom.js';
 
 let timer = null;
@@ -40,7 +40,7 @@ function showConfirmation(main, booking) {
         el('h2', {}, 'Payment received'),
         el('p', {}, 'Your tickets are booked. Keep your reference.'),
         summary(booking),
-        el('p', {}, el('a', { href: '#/' }, 'Back to events')),
+        el('p', {}, el('a', { href: '#/tickets' }, 'See all my tickets')),
     );
 }
 
@@ -52,16 +52,30 @@ function showEnded(main, reason) {
     );
 }
 
-export async function showCheckout(main, reference) {
+const TIMED_OUT = 'ran out of time and the tickets were released';
+
+export async function showCheckout(main, eventId, reference) {
     stopCheckoutTimer();
     main.replaceChildren(el('p', { role: 'status' }, 'Loading your reservation…'));
-    const booking = await getBooking(reference);
+    const booking = await getBooking(eventId, reference);
 
     if (booking.status === 'paid') return showConfirmation(main, booking);
-    if (booking.status === 'expired') {
-        return showEnded(main, 'ran out of time and the tickets were released');
+    if (booking.status !== 'pending') return showEnded(main, `is ${booking.status}`);
+
+    async function releaseAndEnd() {
+        try {
+            await cancelBooking(eventId, reference);
+        } catch {
+            // It may already have been cancelled.
+        }
+        showEnded(main, TIMED_OUT);
     }
-    if (booking.status !== 'pending') return showEnded(main, `was ${booking.status}`);
+
+    const deadline = holdDeadline(reference);
+    if (deadline !== null && Date.now() > deadline) {
+        await releaseAndEnd();
+        return undefined;
+    }
 
     const clock = el('span', { class: 'clock', role: 'timer' });
     const liveNote = el('p', { role: 'status', class: 'status' });
@@ -92,28 +106,22 @@ export async function showCheckout(main, reference) {
         cancel,
     );
 
-    async function finishExpired() {
-        try {
-            await getBooking(reference); // lets the expired reservation give its seats back
-        } finally {
-            showEnded(main, 'ran out of time and the tickets were released');
-        }
+    if (deadline !== null) {
+        const tick = () => {
+            const left = deadline - Date.now();
+            clock.textContent = formatClock(left);
+            if (left <= 60000 && !liveNote.textContent) {
+                liveNote.textContent = 'One minute left to pay.';
+                clock.classList.add('urgent');
+            }
+            if (left <= 0) {
+                stopCheckoutTimer();
+                releaseAndEnd();
+            }
+        };
+        tick();
+        timer = setInterval(tick, 1000);
     }
-
-    const tick = () => {
-        const left = booking.expiresAt - Date.now();
-        clock.textContent = formatClock(left);
-        if (left <= 60000 && !liveNote.textContent) {
-            liveNote.textContent = 'One minute left to pay.';
-            clock.classList.add('urgent');
-        }
-        if (left <= 0) {
-            stopCheckoutTimer();
-            finishExpired();
-        }
-    };
-    tick();
-    timer = setInterval(tick, 1000);
 
     form.addEventListener('submit', async (submitEvent) => {
         submitEvent.preventDefault();
@@ -121,15 +129,10 @@ export async function showCheckout(main, reference) {
         pay.disabled = true;
         pay.textContent = 'Processing…';
         try {
-            const paid = await payBooking(reference, { cardNumber: card.value.replace(/\s/g, '') });
+            const paid = await payBooking(eventId, reference, { cardNumber: card.value.replace(/\s/g, '') });
             stopCheckoutTimer();
-            showConfirmation(main, { ...booking, ...paid });
+            showConfirmation(main, paid);
         } catch (error) {
-            if (error.code === 'HOLD_EXPIRED') {
-                stopCheckoutTimer();
-                showEnded(main, 'ran out of time and the tickets were released');
-                return;
-            }
             // A declined card lands here: show the reason and let the person try again.
             message.textContent = error.message;
             pay.disabled = false;
@@ -141,7 +144,7 @@ export async function showCheckout(main, reference) {
     cancel.addEventListener('click', async () => {
         cancel.disabled = true;
         try {
-            await cancelBooking(reference);
+            await cancelBooking(eventId, reference);
             stopCheckoutTimer();
             showEnded(main, 'was cancelled');
         } catch (error) {
@@ -153,7 +156,7 @@ export async function showCheckout(main, reference) {
     main.replaceChildren(
         el('h2', {}, 'Checkout'),
         summary(booking),
-        el('p', { class: 'countdown' }, 'Time left to pay: ', clock),
+        deadline !== null ? el('p', { class: 'countdown' }, 'Time left to pay: ', clock) : null,
         liveNote,
         form,
     );

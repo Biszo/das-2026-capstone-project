@@ -34,6 +34,16 @@ const SCHEMA = `
   );
 `;
 
+const EVENT_SELECT = 'SELECT id, name, city, date, published, organizer_id FROM events';
+
+const BOOKING_SELECT = `
+  SELECT b.reference, b.event_id, e.name AS event_name, t.name AS tier_name,
+         b.attendee_name, b.quantity, b.total_price_kobo, b.status, b.user_id
+    FROM bookings b
+    JOIN tiers t ON t.id = b.tier_id
+    JOIN events e ON e.id = b.event_id
+`;
+
 class SqliteStore {
     constructor(filename = ':memory:') {
         if (filename !== ':memory:') {
@@ -42,10 +52,31 @@ class SqliteStore {
         this.db = new DatabaseSync(filename);
         this.db.exec('PRAGMA foreign_keys = ON');
         this.db.exec(SCHEMA);
+        this.migrate();
     }
 
     close() {
         this.db.close();
+    }
+
+    // Schema changes are numbered. PRAGMA user_version remembers which ones this file has.
+    migrate() {
+        const { user_version: version } = this.db.prepare('PRAGMA user_version').get();
+        if (version >= 2) return;
+        this.transaction(() => {
+            this.db.exec(`
+        CREATE TABLE IF NOT EXISTS users (
+          id INTEGER PRIMARY KEY,
+          email TEXT NOT NULL UNIQUE,
+          name TEXT NOT NULL,
+          password_hash TEXT NOT NULL,
+          role TEXT NOT NULL CHECK (role IN ('organizer', 'attendee', 'staff'))
+        );
+        ALTER TABLE events ADD COLUMN organizer_id INTEGER REFERENCES users (id);
+        ALTER TABLE bookings ADD COLUMN user_id INTEGER REFERENCES users (id);
+        PRAGMA user_version = 2;
+      `);
+        });
     }
 
     // Runs fn as one unit: all of its changes happen, or none of them do.
@@ -73,6 +104,7 @@ class SqliteStore {
             city: row.city,
             date: row.date,
             published: row.published === 1,
+            organizerId: row.organizer_id,
             tiers: tiers.map((tier) => ({
                 name: tier.name,
                 priceKobo: tier.price_kobo,
@@ -82,11 +114,25 @@ class SqliteStore {
         };
     }
 
-    async createEvent(event) {
+    readBooking(row) {
+        return {
+            reference: row.reference,
+            eventId: row.event_id,
+            eventName: row.event_name,
+            tierName: row.tier_name,
+            attendeeName: row.attendee_name,
+            quantity: row.quantity,
+            totalPriceKobo: row.total_price_kobo,
+            status: row.status,
+            userId: row.user_id,
+        };
+    }
+
+    async createEvent(event, organizerId = null) {
         return this.transaction(() => {
             const result = this.db
-                .prepare('INSERT INTO events (name, city, date) VALUES (?, ?, ?)')
-                .run(event.name, event.city, event.date);
+                .prepare('INSERT INTO events (name, city, date, organizer_id) VALUES (?, ?, ?, ?)')
+                .run(event.name, event.city, event.date, organizerId);
             const eventId = Number(result.lastInsertRowid);
             const insertTier = this.db.prepare(
                 'INSERT INTO tiers (event_id, name, price_kobo, capacity) VALUES (?, ?, ?, ?)',
@@ -99,17 +145,25 @@ class SqliteStore {
     }
 
     async getEvent(eventId) {
-        const row = this.db
-            .prepare('SELECT id, name, city, date, published FROM events WHERE id = ?')
-            .get(eventId);
+        const row = this.db.prepare(`${EVENT_SELECT} WHERE id = ?`).get(eventId);
         return row ? this.readEvent(row) : null;
     }
 
     async listEvents() {
-        const rows = this.db
-            .prepare('SELECT id, name, city, date, published FROM events ORDER BY id')
-            .all();
+        const rows = this.db.prepare(`${EVENT_SELECT} ORDER BY id`).all();
         return rows.map((row) => this.readEvent(row));
+    }
+
+    async listEventsByOrganizer(organizerId) {
+        const rows = this.db.prepare(`${EVENT_SELECT} WHERE organizer_id = ? ORDER BY id`).all(organizerId);
+        return rows.map((row) => this.readEvent(row));
+    }
+
+    async updateEvent(eventId, { name, city, date }) {
+        const result = this.db
+            .prepare('UPDATE events SET name = ?, city = ?, date = ? WHERE id = ?')
+            .run(name, city, date, eventId);
+        return result.changes === 1;
     }
 
     async publishEvent(eventId) {
@@ -118,7 +172,7 @@ class SqliteStore {
     }
 
     // Reserve the seats AND record the booking as one unit.
-    async createBooking({ eventId, tierName, attendeeName, quantity }) {
+    async createBooking({ eventId, tierName, attendeeName, quantity, userId = null }) {
         return this.transaction(() => {
             const tier = this.db
                 .prepare('SELECT id, price_kobo FROM tiers WHERE event_id = ? AND name = ?')
@@ -144,37 +198,42 @@ class SqliteStore {
             this.db
                 .prepare(
                     `INSERT INTO bookings
-             (id, reference, event_id, tier_id, attendee_name, quantity, total_price_kobo, status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`,
+             (id, reference, event_id, tier_id, attendee_name, quantity, total_price_kobo, status, user_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
                 )
-                .run(next, reference, eventId, tier.id, attendeeName, quantity, totalPriceKobo);
+                .run(next, reference, eventId, tier.id, attendeeName, quantity, totalPriceKobo, userId);
 
             return {
                 outcome: 'ok',
-                booking: { reference, eventId, tierName, attendeeName, quantity, totalPriceKobo, status: 'pending' },
+                booking: {
+                    reference,
+                    eventId,
+                    tierName,
+                    attendeeName,
+                    quantity,
+                    totalPriceKobo,
+                    status: 'pending',
+                    userId,
+                },
             };
         });
     }
 
     async getBooking(eventId, reference) {
         const row = this.db
-            .prepare(
-                `SELECT b.reference, b.event_id, t.name AS tier_name, b.attendee_name,
-                b.quantity, b.total_price_kobo, b.status
-           FROM bookings b JOIN tiers t ON t.id = b.tier_id
-          WHERE b.event_id = ? AND b.reference = ?`,
-            )
+            .prepare(`${BOOKING_SELECT} WHERE b.event_id = ? AND b.reference = ?`)
             .get(eventId, reference);
-        if (!row) return null;
-        return {
-            reference: row.reference,
-            eventId: row.event_id,
-            tierName: row.tier_name,
-            attendeeName: row.attendee_name,
-            quantity: row.quantity,
-            totalPriceKobo: row.total_price_kobo,
-            status: row.status,
-        };
+        return row ? this.readBooking(row) : null;
+    }
+
+    async listBookingsForUser(userId) {
+        const rows = this.db.prepare(`${BOOKING_SELECT} WHERE b.user_id = ? ORDER BY b.id`).all(userId);
+        return rows.map((row) => this.readBooking(row));
+    }
+
+    async listBookingsForEvent(eventId) {
+        const rows = this.db.prepare(`${BOOKING_SELECT} WHERE b.event_id = ? ORDER BY b.id`).all(eventId);
+        return rows.map((row) => this.readBooking(row));
     }
 
     // Compare-and-swap: the change only happens if the booking is STILL in `from`.
@@ -195,6 +254,39 @@ class SqliteStore {
             }
             return { changed: true, seatsReleased: releaseSeats ? booking.quantity : 0 };
         });
+    }
+
+    async createUser({ email, name, passwordHash, role }) {
+        try {
+            const result = this.db
+                .prepare('INSERT INTO users (email, name, password_hash, role) VALUES (?, ?, ?, ?)')
+                .run(email, name, passwordHash, role);
+            return { outcome: 'ok', user: { id: Number(result.lastInsertRowid), email, name, role } };
+        } catch (error) {
+            if (/UNIQUE constraint failed: users\.email/.test(error.message)) {
+                return { outcome: 'email_taken' };
+            }
+            throw error;
+        }
+    }
+
+    async findUserByEmail(email) {
+        const row = this.db
+            .prepare('SELECT id, email, name, role, password_hash FROM users WHERE email = ?')
+            .get(email);
+        if (!row) return null;
+        return {
+            id: row.id,
+            email: row.email,
+            name: row.name,
+            role: row.role,
+            passwordHash: row.password_hash,
+        };
+    }
+
+    async getUser(id) {
+        const row = this.db.prepare('SELECT id, email, name, role FROM users WHERE id = ?').get(id);
+        return row ? { id: row.id, email: row.email, name: row.name, role: row.role } : null;
     }
 }
 

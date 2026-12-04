@@ -1,213 +1,162 @@
 // All data access for the website lives in this one file.
-// For now it uses fake data kept in the browser. In Build 7 only the inside of
-// these functions changes: they will call the real API with fetch.
+// It talks to the real API with fetch. Nothing else in the website knows about URLs or tokens.
 
 export class ApiError extends Error {
-    constructor(code, message) {
+    constructor(code, message, status = 0) {
         super(message);
         this.name = 'ApiError';
         this.code = code;
+        this.status = status;
     }
 }
 
-// A reservation is held for 10 minutes. For testing, open the site with ?hold=15
-// to make the hold 15 seconds long.
-const holdSeconds =
-    typeof location === 'undefined'
-        ? 600
-        : Number(new URLSearchParams(location.search).get('hold')) || 600;
-const HOLD_MS = holdSeconds * 1000;
-const DECLINED_CARD = '4000000000000002';
+// The login token is kept in sessionStorage: it is forgotten when the tab is closed.
+// Storage can be blocked by browser settings, so every use is wrapped in try/catch.
+const SESSION_KEY = 'ticketing-session';
 
-const events = [
-    {
-        id: 'evt_1',
-        name: 'Lagos Live',
-        city: 'Lagos',
-        date: '2026-12-20',
-        tiers: [
-            { name: 'General', priceKobo: 500000, capacity: 100, seatsSold: 40 },
-            { name: 'VIP', priceKobo: 1500000, capacity: 10, seatsSold: 10 },
-        ],
-    },
-    {
-        id: 'evt_2',
-        name: 'Akure Tech Summit',
-        city: 'Akure',
-        date: '2026-12-05',
-        tiers: [
-            { name: 'General', priceKobo: 200000, capacity: 50, seatsSold: 12 },
-            { name: 'Workshop pass', priceKobo: 900000, capacity: 10, seatsSold: 3 },
-        ],
-    },
-    {
-        id: 'evt_3',
-        name: 'Abuja Food Fair',
-        city: 'Abuja',
-        date: '2027-01-15',
-        tiers: [{ name: 'Entry', priceKobo: 100000, capacity: 200, seatsSold: 150 }],
-    },
-    {
-        id: 'evt_4',
-        name: 'Ibadan Jazz Night',
-        city: 'Ibadan',
-        date: '2026-12-12',
-        tiers: [{ name: 'Standard', priceKobo: 300000, capacity: 30, seatsSold: 30 }],
-    },
-];
-
-const bookings = new Map();
-let nextBookingNumber = 1;
-
-const wait = (ms = 150) => new Promise((resolve) => setTimeout(resolve, ms));
-const copy = (value) => structuredClone(value);
-
-const lowestPrice = (event) => Math.min(...event.tiers.map((tier) => tier.priceKobo));
-const seatsLeft = (event) =>
-    event.tiers.reduce((total, tier) => total + (tier.capacity - tier.seatsSold), 0);
-
-function present(event) {
-    return {
-        ...event,
-        tiers: event.tiers.map((tier) => ({
-            ...tier,
-            seatsAvailable: tier.capacity - tier.seatsSold,
-        })),
-    };
+function readSession() {
+    try {
+        return JSON.parse(sessionStorage.getItem(SESSION_KEY)) || null;
+    } catch {
+        return null;
+    }
 }
 
-function findEvent(eventId) {
-    const event = events.find((candidate) => candidate.id === eventId);
-    if (!event) throw new ApiError('NOT_FOUND', 'That event was not found.');
-    return event;
+function announceSessionChange() {
+    window.dispatchEvent(new Event('session-changed'));
 }
 
-function findBooking(reference) {
-    const booking = bookings.get(reference);
-    if (!booking) throw new ApiError('NOT_FOUND', 'That booking was not found.');
+function saveSession(session) {
+    try {
+        sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    } catch {
+        // Without storage the person simply stays logged out after a reload.
+    }
+    announceSessionChange();
+}
+
+function clearSession() {
+    try {
+        sessionStorage.removeItem(SESSION_KEY);
+    } catch {
+        // Nothing to do.
+    }
+    announceSessionChange();
+}
+
+export function currentUser() {
+    const session = readSession();
+    return session ? session.user : null;
+}
+
+export function logout() {
+    clearSession();
+}
+
+async function request(method, path, { body, query } = {}) {
+    const session = readSession();
+    const headers = {};
+    if (session) headers.Authorization = `Bearer ${session.token}`;
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(query || {})) {
+        if (value !== undefined && value !== '') params.set(key, value);
+    }
+    const queryText = params.toString();
+
+    let response;
+    try {
+        response = await fetch(queryText ? `${path}?${queryText}` : path, {
+            method,
+            headers,
+            body: body === undefined ? undefined : JSON.stringify(body),
+        });
+    } catch {
+        throw new ApiError('NETWORK', 'Could not reach the server. Check your connection and try again.');
+    }
+
+    let data = null;
+    try {
+        data = await response.json();
+    } catch {
+        // The reply had no JSON body.
+    }
+
+    if (!response.ok) {
+        const problem = data && data.error ? data.error : {};
+        // A token that the server no longer accepts means the login has ended.
+        if (response.status === 401 && session) clearSession();
+        throw new ApiError(
+            problem.code || 'ERROR',
+            problem.message || 'Something went wrong. Please try again.',
+            response.status,
+        );
+    }
+    return data;
+}
+
+// If a token was saved earlier, ask the server whether it is still good.
+export async function restoreSession() {
+    const session = readSession();
+    if (!session) return;
+    try {
+        const user = await request('GET', '/me');
+        saveSession({ token: session.token, user });
+    } catch {
+        // A 401 has already cleared the session. A network error leaves it for later.
+    }
+}
+
+export async function signup({ email, name, password, role }) {
+    const session = await request('POST', '/signup', { body: { email, name, password, role } });
+    saveSession(session);
+    return session.user;
+}
+
+export async function login({ email, password }) {
+    const session = await request('POST', '/login', { body: { email, password } });
+    saveSession(session);
+    return session.user;
+}
+
+export const listEvents = (query = {}) => request('GET', '/events', { query });
+export const getEvent = (eventId) => request('GET', `/events/${eventId}`);
+
+// The server does not expire unpaid reservations yet (that arrives in Build 8), so for
+// now the 10 minute countdown is kept by the browser. Open the site with ?hold=15 to test.
+const holdSeconds = Number(new URLSearchParams(location.search).get('hold')) || 600;
+const holdKey = (reference) => `hold-${reference}`;
+
+export async function createBooking(eventId, details) {
+    const booking = await request('POST', `/events/${eventId}/bookings`, { body: details });
+    try {
+        sessionStorage.setItem(holdKey(booking.reference), String(Date.now() + holdSeconds * 1000));
+    } catch {
+        // Without storage the checkout page simply shows no clock.
+    }
     return booking;
 }
 
-function releaseSeats(booking) {
-    const tier = findEvent(booking.eventId).tiers.find((t) => t.name === booking.tierName);
-    tier.seatsSold -= booking.quantity;
-}
-
-// Unpaid reservations whose time has run out give their seats back.
-function expireOldHolds() {
-    for (const booking of bookings.values()) {
-        if (booking.status === 'pending' && Date.now() > booking.expiresAt) {
-            booking.status = 'expired';
-            releaseSeats(booking);
-        }
+export function holdDeadline(reference) {
+    try {
+        const value = Number(sessionStorage.getItem(holdKey(reference)));
+        return value > 0 ? value : null;
+    } catch {
+        return null;
     }
 }
 
-const SORT_KEYS = {
-    date: (event) => Date.parse(event.date),
-    price: lowestPrice,
-    availability: seatsLeft,
-};
-
-function sortEvents(list, key, direction) {
-    if (!Object.hasOwn(SORT_KEYS, key)) return list;
-    const sign = direction === 'desc' ? -1 : 1;
-    return [...list].sort((a, b) => sign * (SORT_KEYS[key](a) - SORT_KEYS[key](b)));
-}
-
-export async function listEvents(query = {}) {
-    await wait();
-    expireOldHolds();
-    const text = (query.text || '').trim().toLowerCase();
-    const city = (query.city || '').trim().toLowerCase();
-    const maxPriceKobo = Number(query.maxPriceKobo) || Infinity;
-
-    const found = events.filter((event) => {
-        if (text && !`${event.name} ${event.city}`.toLowerCase().includes(text)) return false;
-        if (city && event.city.toLowerCase() !== city) return false;
-        return lowestPrice(event) <= maxPriceKobo;
-    });
-    return copy(sortEvents(found, query.sort, query.direction).map(present));
-}
-
-export async function getEvent(eventId) {
-    await wait();
-    expireOldHolds();
-    return copy(present(findEvent(eventId)));
-}
-
-export async function createBooking(eventId, { tierName, attendeeName, quantity }) {
-    await wait();
-    expireOldHolds();
-    const event = findEvent(eventId);
-    const tier = event.tiers.find((candidate) => candidate.name === tierName);
-    if (!tier) throw new ApiError('NOT_FOUND', 'That ticket type was not found.');
-    if (typeof attendeeName !== 'string' || attendeeName.trim() === '') {
-        throw new ApiError('VALIDATION', 'Please enter your name.');
-    }
-    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 10) {
-        throw new ApiError('VALIDATION', 'Choose between 1 and 10 tickets.');
-    }
-    const left = tier.capacity - tier.seatsSold;
-    if (quantity > left) {
-        throw new ApiError(
-            'SOLD_OUT',
-            left === 0 ? `${tier.name} is sold out.` : `Only ${left} ticket(s) left in ${tier.name}.`,
-        );
-    }
-
-    tier.seatsSold += quantity;
-    const reference = `TKT-${String(nextBookingNumber).padStart(6, '0')}`;
-    nextBookingNumber += 1;
-    const booking = {
-        reference,
-        eventId,
-        tierName,
-        attendeeName: attendeeName.trim(),
-        quantity,
-        totalPriceKobo: tier.priceKobo * quantity,
-        status: 'pending',
-        expiresAt: Date.now() + HOLD_MS,
-    };
-    bookings.set(reference, booking);
-    return copy(booking);
-}
-
-export async function getBooking(reference) {
-    await wait();
-    expireOldHolds();
-    const booking = findBooking(reference);
-    return copy({ ...booking, eventName: findEvent(booking.eventId).name });
-}
-
-export async function payBooking(reference, { cardNumber } = {}) {
-    await wait(600);
-    expireOldHolds();
-    const booking = findBooking(reference);
-    if (booking.status === 'expired') {
-        throw new ApiError('HOLD_EXPIRED', 'Your reservation ran out of time. Please start again.');
-    }
-    if (booking.status !== 'pending') {
-        throw new ApiError('INVALID_STATE', `This booking is already ${booking.status}.`);
-    }
-    if (typeof cardNumber !== 'string' || !/^\d{16}$/.test(cardNumber)) {
-        throw new ApiError('VALIDATION', 'The card number must be 16 digits.');
-    }
-    if (cardNumber === DECLINED_CARD) {
-        throw new ApiError('PAYMENT_DECLINED', 'The card was declined. Try another card.');
-    }
-    booking.status = 'paid';
-    return copy(booking);
-}
-
-export async function cancelBooking(reference) {
-    await wait();
-    expireOldHolds();
-    const booking = findBooking(reference);
-    if (booking.status !== 'pending') {
-        throw new ApiError('INVALID_STATE', `A ${booking.status} booking cannot be cancelled.`);
-    }
-    booking.status = 'cancelled';
-    releaseSeats(booking);
-    return copy(booking);
-}
+export const getBooking = (eventId, reference) =>
+    request('GET', `/events/${eventId}/bookings/${reference}`);
+export const payBooking = (eventId, reference, card) =>
+    request('POST', `/events/${eventId}/bookings/${reference}/pay`, { body: card });
+export const cancelBooking = (eventId, reference) =>
+    request('POST', `/events/${eventId}/bookings/${reference}/cancel`);
+export const listMyBookings = () => request('GET', '/me/bookings');
+export const listMyEvents = () => request('GET', '/me/events');
+export const createEvent = (details) => request('POST', '/events', { body: details });
+export const updateEvent = (eventId, changes) =>
+    request('PATCH', `/events/${eventId}`, { body: changes });
+export const publishEvent = (eventId) => request('POST', `/events/${eventId}/publish`);
+export const listEventBookings = (eventId) => request('GET', `/events/${eventId}/bookings`);
