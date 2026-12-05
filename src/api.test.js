@@ -314,3 +314,32 @@ test('booking more seats than remain gives 409 SOLD_OUT', async (t) => {
     assert.equal(res.status, 409);
     assert.equal(res.body.error.code, 'SOLD_OUT');
 });
+
+
+test('a paid booking can be cancelled for a refund, and the refund is shown first', async (t) => {
+    const base = await start(t, { now: () => Date.parse('2026-12-01') });
+    const olu = await signup(base, 'organizer', 'Olu');
+    const ada = await signup(base, 'attendee', 'Ada');
+    const bayo = await signup(base, 'attendee', 'Bayo');
+    await call(base, 'POST', '/events', { token: olu, body: eventInput() });
+    await call(base, 'POST', '/events/evt_1/publish', { token: olu });
+    const booked = await call(base, 'POST', '/events/evt_1/bookings', { token: ada, body: seat });
+    const path = `/events/evt_1/bookings/${booked.body.reference}`;
+    await call(base, 'POST', `${path}/pay`, { token: ada, body: { cardNumber: GOOD_CARD } });
+
+    const quote = await call(base, 'GET', `${path}/cancellation`, { token: ada });
+    assert.equal(quote.status, 200);
+    assert.deepEqual(quote.body, { allowed: true, percent: 100, refundKobo: 500000, paid: true });
+    assert.equal((await call(base, 'GET', `${path}/cancellation`, { token: bayo })).status, 404);
+    assert.equal((await call(base, 'GET', `${path}/cancellation`)).status, 401);
+
+    const cancelled = await call(base, 'POST', `${path}/cancel`, { token: ada });
+    assert.equal(cancelled.status, 200);
+    assert.equal(cancelled.body.refundKobo, 500000);
+    assert.equal(cancelled.body.booking.status, 'cancelled');
+    assert.equal((await call(base, 'GET', '/events/evt_1')).body.tiers[0].seatsAvailable, 2);
+
+    const again = await call(base, 'POST', `${path}/cancel`, { token: ada });
+    assert.equal(again.status, 409);
+    assert.equal(again.body.error.code, 'INVALID_TRANSITION');
+});

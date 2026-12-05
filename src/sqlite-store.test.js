@@ -227,7 +227,7 @@ test('reopening a database keeps its data and its schema version', async (t) => 
     first.close();
 
     const second = new SqliteStore(file);
-    assert.equal(second.db.prepare('PRAGMA user_version').get().user_version, 3);
+    assert.equal(second.db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
     assert.equal((await second.getEvent(id)).organizerId, organizer.id);
     second.close();
 });
@@ -315,13 +315,15 @@ test('an older database is upgraded and its waiting bookings get an expiry time'
     });
     // Pretend this file was made before version 3.
     first.db.exec('ALTER TABLE bookings DROP COLUMN expires_at');
+    first.db.exec('ALTER TABLE bookings DROP COLUMN refund_kobo');
     first.db.exec('PRAGMA user_version = 2');
     first.close();
 
     const upgraded = new SqliteStore(file);
-    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 3);
+    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
     const loaded = await upgraded.getBooking(id, booking.reference);
     assert.equal(loaded.status, 'pending');
     assert.ok(loaded.expiresAt > Date.now());
+    assert.equal(loaded.refundKobo, null);
     upgraded.close();
 });
