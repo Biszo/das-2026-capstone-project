@@ -46,6 +46,7 @@ function createApp(store, options = {}) {
         processPayment: options.processPayment,
         now: options.now,
         holdMs: options.holdMs,
+        offerMs: options.offerMs,
     });
     const accounts = createAccounts(store, { secret: options.secret, now: options.now });
     return { ...services, ...accounts };
@@ -79,7 +80,8 @@ function createServer(api = createApp(new SqliteStore())) {
 }
 
 // The scheduled job: every few seconds, give back the seats of reservations that ran out of
-// time. Every request also does this first, so the job only keeps things tidy.
+// time (and pass them to the waitlist). Every request also does this first, so the job only
+// keeps things tidy.
 function startExpiryJob(api, everyMs = 15_000) {
     const timer = setInterval(() => {
         api.expireHolds().catch((error) => console.error('Expiry job failed:', error));
@@ -88,14 +90,22 @@ function startExpiryJob(api, everyMs = 15_000) {
     return timer;
 }
 
+function secondsToMs(value) {
+    return Number(value) > 0 ? Number(value) * 1000 : undefined;
+}
+
 if (require.main === module) {
     const port = Number(process.env.PORT) || 3000;
     const dataDir = path.join(__dirname, '..', 'data');
     const file = process.env.DATABASE_FILE || path.join(dataDir, 'ticketing.db');
     const secret = loadSecret(path.join(dataDir, 'token-secret'));
-    // HOLD_SECONDS is only for trying expiry by hand. Normally a hold lasts 10 minutes.
-    const holdMs = Number(process.env.HOLD_SECONDS) > 0 ? Number(process.env.HOLD_SECONDS) * 1000 : undefined;
-    const api = createApp(new SqliteStore(file), { secret, holdMs });
+    // HOLD_SECONDS and OFFER_SECONDS are only for trying things by hand. Normally a hold lasts
+    // 10 minutes and a waitlist offer lasts 15 minutes.
+    const api = createApp(new SqliteStore(file), {
+        secret,
+        holdMs: secondsToMs(process.env.HOLD_SECONDS),
+        offerMs: secondsToMs(process.env.OFFER_SECONDS),
+    });
     createServer(api).listen(port, () => {
         console.log(`Server running at http://localhost:${port}`);
         console.log(`Data is stored in ${file}`);
