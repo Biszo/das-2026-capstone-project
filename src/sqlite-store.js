@@ -5,7 +5,7 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 
 // Bump this whenever migrate() gets a new step. Tests read it from here.
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 // CHECK rules make the database itself refuse bad data, even if our code has a bug.
 const SCHEMA = `
@@ -47,6 +47,23 @@ const BOOKING_SELECT = `
     JOIN tiers t ON t.id = b.tier_id
     JOIN events e ON e.id = b.event_id
 `;
+
+// A waiting entry's place in line is the number of earlier waiting entries for the same
+// ticket type, plus one. Entries are ordered by id, which grows as people join.
+const ENTRY_SELECT = `
+  SELECT w.id, w.event_id, e.name AS event_name, t.name AS tier_name, w.quantity, w.status,
+         w.booking_reference, w.offer_expires_at, w.user_id,
+         CASE WHEN w.status = 'waiting'
+              THEN (SELECT COUNT(*) FROM waitlist_entries p
+                     WHERE p.tier_id = w.tier_id AND p.status = 'waiting' AND p.id < w.id) + 1
+              ELSE NULL END AS position
+    FROM waitlist_entries w
+    JOIN tiers t ON t.id = w.tier_id
+    JOIN events e ON e.id = w.event_id
+`;
+
+// When a booking that came from a waitlist offer changes, its waitlist entry follows.
+const ENTRY_STATUS_AFTER_BOOKING = { paid: 'fulfilled', cancelled: 'lapsed', expired: 'lapsed' };
 
 class SqliteStore {
     constructor(filename = ':memory:') {
@@ -93,6 +110,25 @@ class SqliteStore {
             if (version < 4) {
                 // How much money went back to the buyer when the booking was cancelled.
                 this.db.exec('ALTER TABLE bookings ADD COLUMN refund_kobo INTEGER');
+            }
+            if (version < 5) {
+                this.db.exec(`
+          CREATE TABLE IF NOT EXISTS waitlist_entries (
+            id INTEGER PRIMARY KEY,
+            event_id INTEGER NOT NULL REFERENCES events (id),
+            tier_id INTEGER NOT NULL REFERENCES tiers (id),
+            user_id INTEGER NOT NULL REFERENCES users (id),
+            attendee_name TEXT NOT NULL,
+            quantity INTEGER NOT NULL CHECK (quantity >= 1 AND quantity <= 10),
+            status TEXT NOT NULL
+              CHECK (status IN ('waiting', 'offered', 'fulfilled', 'lapsed', 'left')),
+            joined_at INTEGER NOT NULL,
+            booking_reference TEXT,
+            offer_expires_at INTEGER
+          );
+          CREATE UNIQUE INDEX IF NOT EXISTS waitlist_one_active
+            ON waitlist_entries (user_id, tier_id) WHERE status IN ('waiting', 'offered');
+        `);
             }
             this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
         });
@@ -149,6 +185,21 @@ class SqliteStore {
         };
     }
 
+    mapEntry(row) {
+        return {
+            id: row.id,
+            eventId: row.event_id,
+            eventName: row.event_name,
+            tierName: row.tier_name,
+            quantity: row.quantity,
+            status: row.status,
+            position: row.position,
+            bookingReference: row.booking_reference,
+            offerExpiresAt: row.offer_expires_at,
+            userId: row.user_id,
+        };
+    }
+
     async createEvent(event, organizerId = null) {
         return this.transaction(() => {
             const result = this.db
@@ -192,54 +243,59 @@ class SqliteStore {
         return result.changes === 1;
     }
 
+    // Takes the seats and records a pending booking. Must run inside a transaction.
+    // Returns null when there is not enough room.
+    reserveSeats({ tier, eventId, attendeeName, quantity, userId, expiresAt }) {
+        // THE FIX FOR OVERSELLING: check and reserve in ONE statement.
+        const reserved = this.db
+            .prepare(
+                'UPDATE tiers SET seats_sold = seats_sold + ? WHERE id = ? AND seats_sold + ? <= capacity',
+            )
+            .run(quantity, tier.id, quantity);
+        if (reserved.changes !== 1) return null;
+
+        const next = this.db.prepare('SELECT COALESCE(MAX(id), 0) + 1 AS n FROM bookings').get().n;
+        const reference = `TKT-${String(next).padStart(6, '0')}`;
+        const totalPriceKobo = tier.price_kobo * quantity;
+        this.db
+            .prepare(
+                `INSERT INTO bookings
+           (id, reference, event_id, tier_id, attendee_name, quantity, total_price_kobo,
+            status, user_id, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+            )
+            .run(next, reference, eventId, tier.id, attendeeName, quantity, totalPriceKobo, userId, expiresAt);
+
+        return {
+            reference,
+            eventId,
+            tierName: tier.name,
+            attendeeName,
+            quantity,
+            totalPriceKobo,
+            status: 'pending',
+            userId,
+            expiresAt,
+            refundKobo: null,
+        };
+    }
+
     // Reserve the seats AND record the booking as one unit.
     async createBooking({ eventId, tierName, attendeeName, quantity, userId = null, expiresAt = null }) {
         return this.transaction(() => {
             const tier = this.db
-                .prepare('SELECT id, price_kobo FROM tiers WHERE event_id = ? AND name = ?')
+                .prepare('SELECT id, name, price_kobo FROM tiers WHERE event_id = ? AND name = ?')
                 .get(eventId, tierName);
             if (!tier) return { outcome: 'no_tier' };
 
-            // THE FIX FOR OVERSELLING: check and reserve in ONE statement.
-            const reserved = this.db
-                .prepare(
-                    'UPDATE tiers SET seats_sold = seats_sold + ? WHERE id = ? AND seats_sold + ? <= capacity',
-                )
-                .run(quantity, tier.id, quantity);
-            if (reserved.changes !== 1) {
+            const booking = this.reserveSeats({ tier, eventId, attendeeName, quantity, userId, expiresAt });
+            if (!booking) {
                 const row = this.db
                     .prepare('SELECT capacity - seats_sold AS remaining FROM tiers WHERE id = ?')
                     .get(tier.id);
                 return { outcome: 'sold_out', seatsAvailable: row.remaining };
             }
-
-            const next = this.db.prepare('SELECT COALESCE(MAX(id), 0) + 1 AS n FROM bookings').get().n;
-            const reference = `TKT-${String(next).padStart(6, '0')}`;
-            const totalPriceKobo = tier.price_kobo * quantity;
-            this.db
-                .prepare(
-                    `INSERT INTO bookings
-             (id, reference, event_id, tier_id, attendee_name, quantity, total_price_kobo,
-              status, user_id, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
-                )
-                .run(next, reference, eventId, tier.id, attendeeName, quantity, totalPriceKobo, userId, expiresAt);
-
-            return {
-                outcome: 'ok',
-                booking: {
-                    reference,
-                    eventId,
-                    tierName,
-                    attendeeName,
-                    quantity,
-                    totalPriceKobo,
-                    status: 'pending',
-                    userId,
-                    expiresAt,
-                    refundKobo: null,
-                },
-            };
+            return { outcome: 'ok', booking };
         });
     }
 
@@ -260,10 +316,68 @@ class SqliteStore {
         return rows.map((row) => this.readBooking(row));
     }
 
+    // When a booking that came from a waitlist offer changes, its waitlist entry follows.
+    syncWaitlistEntry(reference, bookingStatus) {
+        if (!Object.hasOwn(ENTRY_STATUS_AFTER_BOOKING, bookingStatus)) return;
+        this.db
+            .prepare(
+                "UPDATE waitlist_entries SET status = ? WHERE booking_reference = ? AND status = 'offered'",
+            )
+            .run(ENTRY_STATUS_AFTER_BOOKING[bookingStatus], reference);
+    }
+
+    // Offers free seats to the people waiting for this ticket type. Must run inside a
+    // transaction. The earliest waiting entry whose request FITS gets the seats, as a held
+    // booking that lasts offerMs. Someone whose request is too big for the seats that are free
+    // is skipped for now and keeps their place. Returns how many offers were made.
+    offerSeats(tierId, now, offerMs) {
+        const tier = this.db
+            .prepare('SELECT id, name, event_id, price_kobo FROM tiers WHERE id = ?')
+            .get(tierId);
+        const free = this.db.prepare('SELECT capacity - seats_sold AS available FROM tiers WHERE id = ?');
+        const nextInLine = this.db.prepare(
+            `SELECT id, user_id, attendee_name, quantity FROM waitlist_entries
+        WHERE tier_id = ? AND status = 'waiting' AND quantity <= ?
+        ORDER BY id LIMIT 1`,
+        );
+        const markOffered = this.db.prepare(
+            `UPDATE waitlist_entries
+          SET status = 'offered', booking_reference = ?, offer_expires_at = ?
+        WHERE id = ?`,
+        );
+
+        let offers = 0;
+        while (true) {
+            const { available } = free.get(tierId);
+            if (available <= 0) break;
+            const entry = nextInLine.get(tierId, available);
+            if (!entry) break;
+            const booking = this.reserveSeats({
+                tier,
+                eventId: tier.event_id,
+                attendeeName: entry.attendee_name,
+                quantity: entry.quantity,
+                userId: entry.user_id,
+                expiresAt: now + offerMs,
+            });
+            if (!booking) break;
+            markOffered.run(booking.reference, now + offerMs, entry.id);
+            offers += 1;
+        }
+        return offers;
+    }
+
     // Compare-and-swap: the change only happens if the booking is STILL in `from`, so a
     // second attempt finds nothing to do and the seats can never be released twice.
-    // refundKobo, when given, is recorded in the same step.
-    async changeBookingStatus(reference, from, to, { releaseSeats = false, refundKobo = null } = {}) {
+    // refundKobo, when given, is recorded in the same step. When seats are released and an
+    // offer setting is given, the freed seats go to the waitlist in the SAME step, so nobody
+    // can jump the queue in between.
+    async changeBookingStatus(
+        reference,
+        from,
+        to,
+        { releaseSeats = false, refundKobo = null, offer = null } = {},
+    ) {
         return this.transaction(() => {
             const booking = this.db
                 .prepare('SELECT tier_id, quantity FROM bookings WHERE reference = ? AND status = ?')
@@ -276,10 +390,12 @@ class SqliteStore {
             WHERE reference = ? AND status = ?`,
                 )
                 .run(to, refundKobo, reference, from);
+            this.syncWaitlistEntry(reference, to);
             if (releaseSeats) {
                 this.db
                     .prepare('UPDATE tiers SET seats_sold = seats_sold - ? WHERE id = ?')
                     .run(booking.quantity, booking.tier_id);
+                if (offer) this.offerSeats(booking.tier_id, offer.now, offer.offerMs);
             }
             return { changed: true, seatsReleased: releaseSeats ? booking.quantity : 0 };
         });
@@ -287,8 +403,10 @@ class SqliteStore {
 
     // Gives back the seats of every unpaid booking whose time has run out (at or before `now`).
     // A booking is only expired if it is STILL pending, and its seats are released in the same
-    // transaction, so the seats of one booking can never be released twice.
-    async expireHolds(now) {
+    // transaction, so the seats of one booking can never be released twice. With offerMs, the
+    // freed seats are then offered to the waitlist, so an offer that runs out passes to the
+    // next person.
+    async expireHolds(now, offerMs = null) {
         return this.transaction(() => {
             const due = this.db
                 .prepare(
@@ -300,15 +418,76 @@ class SqliteStore {
                 "UPDATE bookings SET status = 'expired' WHERE reference = ? AND status = 'pending'",
             );
             const release = this.db.prepare('UPDATE tiers SET seats_sold = seats_sold - ? WHERE id = ?');
+            const freedTiers = new Set();
             let expired = 0;
             for (const booking of due) {
                 if (markExpired.run(booking.reference).changes === 1) {
                     release.run(booking.quantity, booking.tier_id);
+                    this.syncWaitlistEntry(booking.reference, 'expired');
+                    freedTiers.add(booking.tier_id);
                     expired += 1;
                 }
             }
+            if (offerMs !== null) {
+                for (const tierId of freedTiers) this.offerSeats(tierId, now, offerMs);
+            }
             return expired;
         });
+    }
+
+    // Joins the waitlist. Only a sold-out ticket type has one, and each person can hold only
+    // one active place per ticket type.
+    async joinWaitlist({ eventId, tierName, userId, attendeeName, quantity, now }) {
+        return this.transaction(() => {
+            const tier = this.db
+                .prepare('SELECT id, capacity, seats_sold FROM tiers WHERE event_id = ? AND name = ?')
+                .get(eventId, tierName);
+            if (!tier) return { outcome: 'no_tier' };
+            if (tier.seats_sold < tier.capacity) {
+                return { outcome: 'not_sold_out', seatsAvailable: tier.capacity - tier.seats_sold };
+            }
+            const active = this.db
+                .prepare(
+                    `SELECT id FROM waitlist_entries
+            WHERE user_id = ? AND tier_id = ? AND status IN ('waiting', 'offered')`,
+                )
+                .get(userId, tier.id);
+            if (active) return { outcome: 'already_waiting' };
+
+            const result = this.db
+                .prepare(
+                    `INSERT INTO waitlist_entries
+             (event_id, tier_id, user_id, attendee_name, quantity, status, joined_at)
+           VALUES (?, ?, ?, ?, ?, 'waiting', ?)`,
+                )
+                .run(eventId, tier.id, userId, attendeeName, quantity, now);
+            const row = this.db
+                .prepare(`${ENTRY_SELECT} WHERE w.id = ?`)
+                .get(Number(result.lastInsertRowid));
+            return { outcome: 'ok', entry: this.mapEntry(row) };
+        });
+    }
+
+    // Leaving only works while you are still waiting. A person who has been offered seats
+    // declines by cancelling the held booking instead.
+    async leaveWaitlist(userId, entryId) {
+        return this.transaction(() => {
+            const entry = this.db
+                .prepare('SELECT id, status FROM waitlist_entries WHERE id = ? AND user_id = ?')
+                .get(entryId, userId);
+            if (!entry) return { outcome: 'not_found' };
+            const changed = this.db
+                .prepare("UPDATE waitlist_entries SET status = 'left' WHERE id = ? AND status = 'waiting'")
+                .run(entryId);
+            if (changed.changes !== 1) return { outcome: 'not_waiting', status: entry.status };
+            const row = this.db.prepare(`${ENTRY_SELECT} WHERE w.id = ?`).get(entryId);
+            return { outcome: 'ok', entry: this.mapEntry(row) };
+        });
+    }
+
+    async listWaitlistForUser(userId) {
+        const rows = this.db.prepare(`${ENTRY_SELECT} WHERE w.user_id = ? ORDER BY w.id`).all(userId);
+        return rows.map((row) => this.mapEntry(row));
     }
 
     async createUser({ email, name, passwordHash, role }) {
