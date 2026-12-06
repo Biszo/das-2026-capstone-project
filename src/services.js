@@ -4,6 +4,7 @@ const { createEvent } = require('./event');
 const { searchEvents } = require('./search');
 const { sortEvents } = require('./sort');
 const { nextState, InvalidTransitionError } = require('./booking-state');
+const { refundFor } = require('./refund-policy');
 
 class ApiError extends Error {
     constructor(status, code, message) {
@@ -66,6 +67,12 @@ function validateQuantity(quantity) {
     }
 }
 
+function validateTierName(tierName) {
+    if (typeof tierName !== 'string' || tierName.trim() === '') {
+        throw new ApiError(400, 'VALIDATION', 'Ticket tier name must be a non-empty string.');
+    }
+}
+
 // AUTHENTICATION: is there a logged-in user at all?
 function requireLogin(actor) {
     if (!actor) throw new ApiError(401, 'UNAUTHENTICATED', 'Please log in.');
@@ -119,8 +126,29 @@ function presentBooking(booking) {
     return { ...visible, eventId: `evt_${booking.eventId}` };
 }
 
+function presentEntry(entry) {
+    const { userId, ...visible } = entry;
+    return { ...visible, eventId: `evt_${entry.eventId}` };
+}
+
+const DEFAULT_HOLD_MS = 10 * 60 * 1000;
+const DEFAULT_OFFER_MS = 15 * 60 * 1000;
+
 function createServices(store, options = {}) {
     const processPayment = options.processPayment || mockPayment;
+    // The clock is passed in, so tests can move time by hand instead of waiting.
+    const now = options.now || (() => Date.now());
+    const holdMs = options.holdMs ?? DEFAULT_HOLD_MS;
+    const offerMs = options.offerMs ?? DEFAULT_OFFER_MS;
+
+    // Gives back the seats of unpaid bookings whose time has run out. The freed seats are then
+    // offered to the waitlist, so an offer that runs out passes to the next person.
+    const sweep = () => store.expireHolds(now(), offerMs);
+    // Every request starts by doing that, so nobody ever sees seats that should be free.
+    const fresh = (fn) => async (...args) => {
+        await sweep();
+        return fn(...args);
+    };
 
     async function requireEvent(eventId) {
         const event = await store.getEvent(parseEventId(eventId));
@@ -226,9 +254,7 @@ function createServices(store, options = {}) {
         const body = input || {};
         validateAttendeeName(body.attendeeName);
         validateQuantity(body.quantity);
-        if (typeof body.tierName !== 'string' || body.tierName.trim() === '') {
-            throw new ApiError(400, 'VALIDATION', 'Ticket tier name must be a non-empty string.');
-        }
+        validateTierName(body.tierName);
 
         const result = await store.createBooking({
             eventId: event.id,
@@ -236,6 +262,7 @@ function createServices(store, options = {}) {
             attendeeName: body.attendeeName.trim(),
             quantity: body.quantity,
             userId: actor.id,
+            expiresAt: now() + holdMs,
         });
         if (result.outcome === 'no_tier') {
             throw new ApiError(404, 'NOT_FOUND', `Ticket tier "${body.tierName}" was not found.`);
@@ -272,6 +299,9 @@ function createServices(store, options = {}) {
         requireLogin(actor);
         const event = await requireEvent(eventId);
         const booking = await findAccessibleBooking(actor, event, reference, { ownerOnly: true });
+        if (booking.status === 'expired') {
+            throw new ApiError(409, 'HOLD_EXPIRED', 'Your reservation ran out of time. Please start again.');
+        }
         const cardNumber = (input || {}).cardNumber;
         if (typeof cardNumber !== 'string' || !/^\d{16}$/.test(cardNumber)) {
             throw new ApiError(400, 'VALIDATION', 'cardNumber must be 16 digits.');
@@ -292,20 +322,54 @@ function createServices(store, options = {}) {
         return presentBooking(await store.getBooking(event.id, reference));
     }
 
+    // What would cancelling give back? Changes nothing: the website shows this before asking
+    // the person to confirm.
+    async function quoteCancellation(actor, eventId, reference) {
+        requireLogin(actor);
+        const event = await requireEvent(eventId);
+        const booking = await findAccessibleBooking(actor, event, reference, { ownerOnly: true });
+        nextState(booking.status, 'cancel'); // refuses bookings that cannot be cancelled at all
+        if (booking.status === 'pending') {
+            return { allowed: true, percent: 0, refundKobo: 0, paid: false };
+        }
+        const quote = refundFor({
+            totalPriceKobo: booking.totalPriceKobo,
+            eventDate: event.date,
+            now: now(),
+        });
+        return { ...quote, paid: true };
+    }
+
     async function cancelBooking(actor, eventId, reference) {
         requireLogin(actor);
         const event = await requireEvent(eventId);
         const booking = await findAccessibleBooking(actor, event, reference, { ownerOnly: true });
-        if (booking.status === 'paid') {
-            throw new ApiError(
-                409,
-                'REFUND_REQUIRED',
-                'Paid bookings can only be cancelled once refunds exist (Build 8).',
-            );
-        }
         const target = nextState(booking.status, 'cancel');
+
+        let refundKobo = null;
+        if (booking.status === 'paid') {
+            const quote = refundFor({
+                totalPriceKobo: booking.totalPriceKobo,
+                eventDate: event.date,
+                now: now(),
+            });
+            if (!quote.allowed) {
+                throw new ApiError(
+                    409,
+                    'CANCELLATION_CLOSED',
+                    'This event has already started, so the booking can no longer be cancelled.',
+                );
+            }
+            refundKobo = quote.refundKobo;
+        }
+
+        // The status change, the refund amount, the seats and the offer to the next person on
+        // the waitlist all happen in one step, and only if the booking is STILL in the state we
+        // checked. A second cancel finds nothing to do.
         const change = await store.changeBookingStatus(reference, booking.status, target, {
             releaseSeats: true,
+            refundKobo,
+            offer: { now: now(), offerMs },
         });
         if (!change.changed) {
             throw new ApiError(409, 'INVALID_TRANSITION', 'The booking changed before it could be cancelled.');
@@ -313,22 +377,88 @@ function createServices(store, options = {}) {
         return {
             booking: presentBooking(await store.getBooking(event.id, reference)),
             seatsReleased: change.seatsReleased,
+            refundKobo: refundKobo ?? 0,
         };
     }
 
+    async function joinWaitlist(actor, eventId, input) {
+        requireRole(actor, 'attendee');
+        const event = await requireVisibleEvent(actor, eventId);
+        const body = input || {};
+        validateTierName(body.tierName);
+        validateQuantity(body.quantity);
+        const attendeeName = body.attendeeName === undefined ? actor.name : body.attendeeName;
+        validateAttendeeName(attendeeName);
+
+        const result = await store.joinWaitlist({
+            eventId: event.id,
+            tierName: body.tierName,
+            userId: actor.id,
+            attendeeName: attendeeName.trim(),
+            quantity: body.quantity,
+            now: now(),
+        });
+        if (result.outcome === 'no_tier') {
+            throw new ApiError(404, 'NOT_FOUND', `Ticket tier "${body.tierName}" was not found.`);
+        }
+        if (result.outcome === 'not_sold_out') {
+            throw new ApiError(
+                409,
+                'NOT_SOLD_OUT',
+                `"${body.tierName}" still has ${result.seatsAvailable} seat(s) available, so you can book it directly.`,
+            );
+        }
+        if (result.outcome === 'already_waiting') {
+            throw new ApiError(409, 'ALREADY_WAITING', 'You are already on the waitlist for this ticket type.');
+        }
+        return presentEntry(result.entry);
+    }
+
+    async function leaveWaitlist(actor, entryId) {
+        requireRole(actor, 'attendee');
+        if (!/^\d+$/.test(String(entryId))) {
+            throw new ApiError(404, 'NOT_FOUND', 'That waitlist place was not found.');
+        }
+        const result = await store.leaveWaitlist(actor.id, Number(entryId));
+        if (result.outcome === 'not_found') {
+            throw new ApiError(404, 'NOT_FOUND', 'That waitlist place was not found.');
+        }
+        if (result.outcome === 'not_waiting') {
+            throw new ApiError(
+                409,
+                'NOT_WAITING',
+                result.status === 'offered'
+                    ? 'You have been offered seats. Cancel the reservation to decline them.'
+                    : `This waitlist place is already ${result.status}.`,
+            );
+        }
+        return presentEntry(result.entry);
+    }
+
+    async function listMyWaitlist(actor) {
+        requireRole(actor, 'attendee');
+        return (await store.listWaitlistForUser(actor.id)).map(presentEntry);
+    }
+
     return {
-        createEvent: guarded(createEventDraft),
-        updateEvent: guarded(updateEvent),
-        publishEvent: guarded(publishEvent),
-        getEvent: guarded(getEvent),
-        listEvents: guarded(listEvents),
-        listMyEvents: guarded(listMyEvents),
-        createBooking: guarded(createBooking),
-        getBooking: guarded(getBooking),
-        listMyBookings: guarded(listMyBookings),
-        listEventBookings: guarded(listEventBookings),
-        payBooking: guarded(payBooking),
-        cancelBooking: guarded(cancelBooking),
+        createEvent: guarded(fresh(createEventDraft)),
+        updateEvent: guarded(fresh(updateEvent)),
+        publishEvent: guarded(fresh(publishEvent)),
+        getEvent: guarded(fresh(getEvent)),
+        listEvents: guarded(fresh(listEvents)),
+        listMyEvents: guarded(fresh(listMyEvents)),
+        createBooking: guarded(fresh(createBooking)),
+        getBooking: guarded(fresh(getBooking)),
+        listMyBookings: guarded(fresh(listMyBookings)),
+        listEventBookings: guarded(fresh(listEventBookings)),
+        payBooking: guarded(fresh(payBooking)),
+        quoteCancellation: guarded(fresh(quoteCancellation)),
+        cancelBooking: guarded(fresh(cancelBooking)),
+        joinWaitlist: guarded(fresh(joinWaitlist)),
+        leaveWaitlist: guarded(fresh(leaveWaitlist)),
+        listMyWaitlist: guarded(fresh(listMyWaitlist)),
+        // Used by the scheduled job. Returns how many bookings expired.
+        expireHolds: guarded(sweep),
     };
 }
 

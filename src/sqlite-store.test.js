@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { SqliteStore } = require('./sqlite-store');
+const { SqliteStore, SCHEMA_VERSION } = require('./sqlite-store');
 
 function sampleEvent(overrides = {}) {
     return {
@@ -227,7 +227,103 @@ test('reopening a database keeps its data and its schema version', async (t) => 
     first.close();
 
     const second = new SqliteStore(file);
-    assert.equal(second.db.prepare('PRAGMA user_version').get().user_version, 2);
+    assert.equal(second.db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
     assert.equal((await second.getEvent(id)).organizerId, organizer.id);
     second.close();
+});
+
+
+const seatsSold = async (store, eventId) => (await store.getEvent(eventId)).tiers[0].seatsSold;
+
+test('a booking records when its hold ends', async () => {
+    const store = new SqliteStore();
+    const id = await store.createEvent(sampleEvent());
+    const { booking } = await store.createBooking({
+        eventId: id,
+        tierName: 'General',
+        attendeeName: 'Ada',
+        quantity: 1,
+        expiresAt: 5000,
+    });
+    assert.equal(booking.expiresAt, 5000);
+    assert.equal((await store.getBooking(id, booking.reference)).expiresAt, 5000);
+});
+
+test('expiring gives the seats back exactly once, at the exact moment', async () => {
+    const store = new SqliteStore();
+    const id = await store.createEvent(sampleEvent());
+    const { booking } = await store.createBooking({
+        eventId: id,
+        tierName: 'General',
+        attendeeName: 'Ada',
+        quantity: 2,
+        expiresAt: 1000,
+    });
+    assert.equal(await store.expireHolds(999), 0);
+    assert.equal(await seatsSold(store, id), 2);
+
+    assert.equal(await store.expireHolds(1000), 1);
+    assert.equal(await seatsSold(store, id), 0);
+    assert.equal((await store.getBooking(id, booking.reference)).status, 'expired');
+
+    assert.equal(await store.expireHolds(5000), 0);
+    assert.equal(await seatsSold(store, id), 0);
+});
+
+test('a paid booking never expires', async () => {
+    const store = new SqliteStore();
+    const id = await store.createEvent(sampleEvent());
+    const { booking } = await store.createBooking({
+        eventId: id,
+        tierName: 'General',
+        attendeeName: 'Ada',
+        quantity: 1,
+        expiresAt: 1000,
+    });
+    await store.changeBookingStatus(booking.reference, 'pending', 'paid');
+    assert.equal(await store.expireHolds(10 ** 12), 0);
+    assert.equal(await seatsSold(store, id), 1);
+    assert.equal((await store.getBooking(id, booking.reference)).status, 'paid');
+});
+
+test('only the bookings past their time expire', async () => {
+    const store = new SqliteStore();
+    const id = await store.createEvent(sampleEvent());
+    const make = (name, expiresAt) =>
+        store.createBooking({ eventId: id, tierName: 'General', attendeeName: name, quantity: 1, expiresAt });
+    const early = (await make('Ada', 1000)).booking;
+    const late = (await make('Bayo', 5000)).booking;
+
+    assert.equal(await store.expireHolds(2000), 1);
+    assert.equal((await store.getBooking(id, early.reference)).status, 'expired');
+    assert.equal((await store.getBooking(id, late.reference)).status, 'pending');
+    assert.equal(await seatsSold(store, id), 1);
+});
+
+test('an older database is upgraded and its waiting bookings get an expiry time', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ticketing-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'old.db');
+
+    const first = new SqliteStore(file);
+    const id = await first.createEvent(sampleEvent());
+    const { booking } = await first.createBooking({
+        eventId: id,
+        tierName: 'General',
+        attendeeName: 'Ada',
+        quantity: 1,
+    });
+    // Pretend this file was made before version 3.
+    first.db.exec('ALTER TABLE bookings DROP COLUMN expires_at');
+    first.db.exec('ALTER TABLE bookings DROP COLUMN refund_kobo');
+    first.db.exec('PRAGMA user_version = 2');
+    first.close();
+
+    const upgraded = new SqliteStore(file);
+    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
+    const loaded = await upgraded.getBooking(id, booking.reference);
+    assert.equal(loaded.status, 'pending');
+    assert.ok(loaded.expiresAt > Date.now());
+    assert.equal(loaded.refundKobo, null);
+    upgraded.close();
 });

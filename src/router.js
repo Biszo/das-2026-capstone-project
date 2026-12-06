@@ -57,6 +57,7 @@ const ROUTES = [
     route('GET', '/me', (api, p, c) => c.actor, 200, { auth: true }),
     route('GET', '/me/bookings', (api, p, c) => api.listMyBookings(c.actor)),
     route('GET', '/me/events', (api, p, c) => api.listMyEvents(c.actor)),
+    route('GET', '/me/waitlist', (api, p, c) => api.listMyWaitlist(c.actor)),
     route('GET', '/events', (api, p, c) => api.listEvents(c.query)),
     route('POST', '/events', (api, p, c) => api.createEvent(c.actor, c.body), 201),
     route('GET', '/events/:eventId', (api, [eventId], c) => api.getEvent(c.actor, eventId)),
@@ -74,6 +75,12 @@ const ROUTES = [
         api.payBooking(c.actor, eventId, reference, c.body)),
     route('POST', '/events/:eventId/bookings/:reference/cancel', (api, [eventId, reference], c) =>
         api.cancelBooking(c.actor, eventId, reference)),
+    route('GET', '/events/:eventId/bookings/:reference/cancellation', (api, [eventId, reference], c) =>
+        api.quoteCancellation(c.actor, eventId, reference)),
+    route('POST', '/events/:eventId/waitlist', (api, [eventId], c) =>
+        api.joinWaitlist(c.actor, eventId, c.body), 201),
+    route('POST', '/waitlist/:entryId/leave', (api, [entryId], c) =>
+        api.leaveWaitlist(c.actor, entryId)),
 ];
 
 function findRoute(method, pathname) {
@@ -94,7 +101,8 @@ function isApiPath(pathname) {
         pathname === '/signup' ||
         pathname === '/login' ||
         pathname === '/me' ||
-        pathname.startsWith('/me/')
+        pathname.startsWith('/me/') ||
+        pathname.startsWith('/waitlist/')
     );
 }
 

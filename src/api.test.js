@@ -314,3 +314,90 @@ test('booking more seats than remain gives 409 SOLD_OUT', async (t) => {
     assert.equal(res.status, 409);
     assert.equal(res.body.error.code, 'SOLD_OUT');
 });
+
+
+test('a paid booking can be cancelled for a refund, and the refund is shown first', async (t) => {
+    const base = await start(t, { now: () => Date.parse('2026-12-01') });
+    const olu = await signup(base, 'organizer', 'Olu');
+    const ada = await signup(base, 'attendee', 'Ada');
+    const bayo = await signup(base, 'attendee', 'Bayo');
+    await call(base, 'POST', '/events', { token: olu, body: eventInput() });
+    await call(base, 'POST', '/events/evt_1/publish', { token: olu });
+    const booked = await call(base, 'POST', '/events/evt_1/bookings', { token: ada, body: seat });
+    const path = `/events/evt_1/bookings/${booked.body.reference}`;
+    await call(base, 'POST', `${path}/pay`, { token: ada, body: { cardNumber: GOOD_CARD } });
+
+    const quote = await call(base, 'GET', `${path}/cancellation`, { token: ada });
+    assert.equal(quote.status, 200);
+    assert.deepEqual(quote.body, { allowed: true, percent: 100, refundKobo: 500000, paid: true });
+    assert.equal((await call(base, 'GET', `${path}/cancellation`, { token: bayo })).status, 404);
+    assert.equal((await call(base, 'GET', `${path}/cancellation`)).status, 401);
+
+    const cancelled = await call(base, 'POST', `${path}/cancel`, { token: ada });
+    assert.equal(cancelled.status, 200);
+    assert.equal(cancelled.body.refundKobo, 500000);
+    assert.equal(cancelled.body.booking.status, 'cancelled');
+    assert.equal((await call(base, 'GET', '/events/evt_1')).body.tiers[0].seatsAvailable, 2);
+
+    const again = await call(base, 'POST', `${path}/cancel`, { token: ada });
+    assert.equal(again.status, 409);
+    assert.equal(again.body.error.code, 'INVALID_TRANSITION');
+});
+
+
+test('the waitlist works over HTTP: join, get offered, leave, and the offer passes on', async (t) => {
+    const clock = { now: 1_700_000_000_000 };
+    const base = await start(t, { now: () => clock.now });
+    const olu = await signup(base, 'organizer', 'Olu');
+    const zed = await signup(base, 'attendee', 'Zed');
+    const ada = await signup(base, 'attendee', 'Ada');
+    const bayo = await signup(base, 'attendee', 'Bayo');
+    const chika = await signup(base, 'attendee', 'Chika');
+    await call(base, 'POST', '/events', {
+        token: olu,
+        body: eventInput({ tiers: [{ name: 'General', priceKobo: 500000, capacity: 1 }] }),
+    });
+    await call(base, 'POST', '/events/evt_1/publish', { token: olu });
+    const held = await call(base, 'POST', '/events/evt_1/bookings', {
+        token: zed,
+        body: { tierName: 'General', attendeeName: 'Zed', quantity: 1 },
+    });
+    assert.equal(held.status, 201);
+
+    const join = (token) =>
+        call(base, 'POST', '/events/evt_1/waitlist', { token, body: { tierName: 'General', quantity: 1 } });
+    assert.equal((await join(undefined)).status, 401);
+    const adaJoin = await join(ada);
+    assert.equal(adaJoin.status, 201);
+    assert.equal(adaJoin.body.status, 'waiting');
+    assert.equal(adaJoin.body.position, 1);
+    assert.equal((await join(bayo)).body.position, 2);
+    const chikaJoin = await join(chika);
+    assert.equal(chikaJoin.body.position, 3);
+    assert.equal((await join(ada)).status, 409);
+
+    // Chika gives up her place. Bayo cannot touch it.
+    assert.equal((await call(base, 'POST', `/waitlist/${chikaJoin.body.id}/leave`, { token: bayo })).status, 404);
+    const left = await call(base, 'POST', `/waitlist/${chikaJoin.body.id}/leave`, { token: chika });
+    assert.equal(left.status, 200);
+    assert.equal(left.body.status, 'left');
+
+    // Zed cancels, and Ada is offered the seat.
+    await call(base, 'POST', `/events/evt_1/bookings/${held.body.reference}/cancel`, { token: zed });
+    const offer = (await call(base, 'GET', '/me/waitlist', { token: ada })).body[0];
+    assert.equal(offer.status, 'offered');
+    assert.ok(offer.bookingReference);
+
+    // Ada does not pay in time, so the offer passes to Bayo.
+    clock.now += 16 * 60 * 1000;
+    assert.equal((await call(base, 'GET', '/me/waitlist', { token: ada })).body[0].status, 'lapsed');
+    const bayoEntry = (await call(base, 'GET', '/me/waitlist', { token: bayo })).body[0];
+    assert.equal(bayoEntry.status, 'offered');
+    const paid = await call(base, 'POST', `/events/evt_1/bookings/${bayoEntry.bookingReference}/pay`, {
+        token: bayo,
+        body: { cardNumber: GOOD_CARD },
+    });
+    assert.equal(paid.status, 200);
+    assert.equal(paid.body.status, 'paid');
+    assert.equal((await call(base, 'GET', '/me/waitlist', { token: bayo })).body[0].status, 'fulfilled');
+});
