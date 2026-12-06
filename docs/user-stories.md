@@ -122,3 +122,36 @@ Acceptance criteria:
 - An empty city gives a clear error.
 - A date that is not a real date gives a clear error.
 - Events can still be created without a city or date.
+
+
+## Build 8: Refunds, expiry and the waitlist
+
+### Story: Cancel a paid booking
+As an attendee, I want to cancel a booking and see what I will get back first, so that I can decide before I confirm.
+
+Acceptance criteria:
+- A week or more before the event, the refund is 100%.
+- From 48 hours up to a week before, the refund is 50%.
+- Under 48 hours before, nothing is refunded, but I can still cancel and release my tickets.
+- Once the event has started, I cannot cancel.
+- The refund is shown before I confirm, and it matches what I am given.
+- Cancelling twice is refused, and my seats are released only once.
+
+### Story: Unpaid reservations expire
+As an organizer, I want unpaid reservations to give their seats back, so that seats are not blocked forever.
+
+Acceptance criteria:
+- An unpaid booking expires 10 minutes after it is made, at exactly that moment.
+- Its seats go back on sale, or to the waitlist.
+- A paid booking never expires.
+- Paying an expired booking is refused and takes no money.
+
+### Story: Join the waitlist
+As an attendee, I want to join a waitlist for a sold-out ticket type, so that I get a chance at seats that become free.
+
+Acceptance criteria:
+- Only a sold-out ticket type has a waitlist, and I can wait only once per ticket type.
+- When seats become free, the person who has waited longest is offered them first.
+- An offer lasts a limited time, and I can pay for it like any booking or decline it.
+- If I do not pay in time, the offer passes to the next person in line.
+- I can leave the waitlist while I am waiting.

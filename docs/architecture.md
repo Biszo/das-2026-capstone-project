@@ -33,3 +33,21 @@ stateDiagram-v2
 ```
 
 Any action not drawn here is refused with `INVALID_TRANSITION`.
+
+
+## Waitlist entries
+
+```mermaid
+stateDiagram-v2
+  [*] --> waiting: join (only when sold out)
+  waiting --> left: leave
+  waiting --> offered: seats free up and it is my turn
+  offered --> fulfilled: pay in time
+  offered --> lapsed: time runs out, or I decline
+  fulfilled --> [*]
+  lapsed --> [*]
+  left --> [*]
+```
+
+An offer is a normal held booking, so paying, declining and running out of time reuse the
+booking rules. The seats are freed and offered in one database step, so nobody can jump the queue.
