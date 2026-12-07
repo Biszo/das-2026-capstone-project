@@ -5,7 +5,7 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 
 // Bump this whenever migrate() gets a new step. Tests read it from here.
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 
 // CHECK rules make the database itself refuse bad data, even if our code has a bug.
 const SCHEMA = `
@@ -42,7 +42,7 @@ const EVENT_SELECT = 'SELECT id, name, city, date, published, organizer_id FROM 
 const BOOKING_SELECT = `
   SELECT b.reference, b.event_id, e.name AS event_name, t.name AS tier_name,
          b.attendee_name, b.quantity, b.total_price_kobo, b.status, b.user_id,
-         b.expires_at, b.refund_kobo
+         b.expires_at, b.refund_kobo, b.checked_in_at
     FROM bookings b
     JOIN tiers t ON t.id = b.tier_id
     JOIN events e ON e.id = b.event_id
@@ -78,6 +78,14 @@ class SqliteStore {
 
     close() {
         this.db.close();
+    }
+
+    // Adds a column only if it is not there yet, so a step can safely run twice.
+    addColumnIfMissing(table, column, definition) {
+        const columns = this.db.prepare(`PRAGMA table_info(${table})`).all();
+        if (!columns.some((info) => info.name === column)) {
+            this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+        }
     }
 
     // Schema changes are numbered. PRAGMA user_version remembers which ones this file has.
@@ -129,6 +137,18 @@ class SqliteStore {
           CREATE UNIQUE INDEX IF NOT EXISTS waitlist_one_active
             ON waitlist_entries (user_id, tier_id) WHERE status IN ('waiting', 'offered');
         `);
+            }
+            if (version < 6) {
+                // Which staff members may check people in at which event, and when a ticket was used.
+                this.db.exec(`
+          CREATE TABLE IF NOT EXISTS event_staff (
+            event_id INTEGER NOT NULL REFERENCES events (id),
+            user_id INTEGER NOT NULL REFERENCES users (id),
+            PRIMARY KEY (event_id, user_id)
+          );
+        `);
+                this.addColumnIfMissing('bookings', 'checked_in_at', 'INTEGER');
+                this.addColumnIfMissing('bookings', 'checked_in_by', 'INTEGER REFERENCES users (id)');
             }
             this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
         });
@@ -182,6 +202,7 @@ class SqliteStore {
             userId: row.user_id,
             expiresAt: row.expires_at,
             refundKobo: row.refund_kobo,
+            checkedInAt: row.checked_in_at,
         };
     }
 
@@ -277,6 +298,7 @@ class SqliteStore {
             userId,
             expiresAt,
             refundKobo: null,
+            checkedInAt: null,
         };
     }
 
@@ -488,6 +510,99 @@ class SqliteStore {
     async listWaitlistForUser(userId) {
         const rows = this.db.prepare(`${ENTRY_SELECT} WHERE w.user_id = ? ORDER BY w.id`).all(userId);
         return rows.map((row) => this.mapEntry(row));
+    }
+
+    // Gives a staff member the right to check people in at one event. A new account is made
+    // only when a password hash is given. An email that belongs to a non-staff account is
+    // never touched.
+    async addStaff({ eventId, email, name = null, passwordHash = null }) {
+        return this.transaction(() => {
+            let user = this.db
+                .prepare('SELECT id, email, name, role FROM users WHERE email = ?')
+                .get(email);
+            let created = false;
+            if (!user) {
+                if (!passwordHash || !name) return { outcome: 'account_needed' };
+                const result = this.db
+                    .prepare(
+                        "INSERT INTO users (email, name, password_hash, role) VALUES (?, ?, ?, 'staff')",
+                    )
+                    .run(email, name, passwordHash);
+                user = { id: Number(result.lastInsertRowid), email, name, role: 'staff' };
+                created = true;
+            } else if (user.role !== 'staff') {
+                return { outcome: 'not_staff' };
+            }
+            this.db
+                .prepare('INSERT OR IGNORE INTO event_staff (event_id, user_id) VALUES (?, ?)')
+                .run(eventId, user.id);
+            return {
+                outcome: 'ok',
+                created,
+                staff: { id: user.id, email: user.email, name: user.name },
+            };
+        });
+    }
+
+    async listStaff(eventId) {
+        return this.db
+            .prepare(
+                `SELECT u.id, u.name, u.email FROM event_staff s
+           JOIN users u ON u.id = s.user_id
+          WHERE s.event_id = ? ORDER BY u.name, u.id`,
+            )
+            .all(eventId)
+            .map((row) => ({ id: row.id, name: row.name, email: row.email }));
+    }
+
+    async removeStaff(eventId, userId) {
+        const result = this.db
+            .prepare('DELETE FROM event_staff WHERE event_id = ? AND user_id = ?')
+            .run(eventId, userId);
+        return result.changes === 1;
+    }
+
+    async listEventsForStaff(userId) {
+        const rows = this.db
+            .prepare(
+                `SELECT e.id, e.name, e.city, e.date, e.published, e.organizer_id
+           FROM events e JOIN event_staff s ON s.event_id = e.id
+          WHERE s.user_id = ? ORDER BY e.id`,
+            )
+            .all(userId);
+        return rows.map((row) => this.readEvent(row));
+    }
+
+    // Marks a paid booking as used. The status only changes if it is STILL paid, in the same
+    // step, so two scans at the same moment cannot both get in.
+    async checkIn({ reference, staffId, now }) {
+        return this.transaction(() => {
+            const find = this.db.prepare(`${BOOKING_SELECT} WHERE b.reference = ?`);
+            const row = find.get(reference);
+            if (!row) return { outcome: 'not_found' };
+
+            const assigned = this.db
+                .prepare('SELECT 1 AS ok FROM event_staff WHERE event_id = ? AND user_id = ?')
+                .get(row.event_id, staffId);
+            if (!assigned) return { outcome: 'not_assigned' };
+
+            if (row.status === 'checked_in') return { outcome: 'already', booking: this.readBooking(row) };
+            if (row.status !== 'paid') return { outcome: 'not_valid', status: row.status };
+
+            const changed = this.db
+                .prepare(
+                    `UPDATE bookings SET status = 'checked_in', checked_in_at = ?, checked_in_by = ?
+            WHERE reference = ? AND status = 'paid'`,
+                )
+                .run(now, staffId, reference);
+            const latest = find.get(reference);
+            if (changed.changes !== 1) {
+                return latest.status === 'checked_in'
+                    ? { outcome: 'already', booking: this.readBooking(latest) }
+                    : { outcome: 'not_valid', status: latest.status };
+            }
+            return { outcome: 'ok', booking: this.readBooking(latest) };
+        });
     }
 
     async createUser({ email, name, passwordHash, role }) {

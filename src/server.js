@@ -1,11 +1,13 @@
 'use strict';
 
 const http = require('node:http');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { SqliteStore } = require('./sqlite-store');
 const { createServices } = require('./services');
 const { createAccounts } = require('./accounts');
+const { createCheckin } = require('./checkin');
 const { loadSecret } = require('./auth');
 const { handleApi, isApiPath, sendJson } = require('./router');
 
@@ -40,16 +42,19 @@ function serveStatic(pathname, res) {
     });
 }
 
-// Joins the booking services and the accounts into one object the router can call.
+// Joins the booking services, the accounts and the check-in into one object the router can
+// call. One secret signs the login tokens and, with its own key, the tickets.
 function createApp(store, options = {}) {
+    const secret = options.secret || crypto.randomBytes(32).toString('base64url');
     const services = createServices(store, {
         processPayment: options.processPayment,
         now: options.now,
         holdMs: options.holdMs,
         offerMs: options.offerMs,
     });
-    const accounts = createAccounts(store, { secret: options.secret, now: options.now });
-    return { ...services, ...accounts };
+    const accounts = createAccounts(store, { secret, now: options.now });
+    const checkin = createCheckin(store, { secret, now: options.now });
+    return { ...services, ...accounts, ...checkin };
 }
 
 function createHandler(api) {

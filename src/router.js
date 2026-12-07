@@ -58,6 +58,8 @@ const ROUTES = [
     route('GET', '/me/bookings', (api, p, c) => api.listMyBookings(c.actor)),
     route('GET', '/me/events', (api, p, c) => api.listMyEvents(c.actor)),
     route('GET', '/me/waitlist', (api, p, c) => api.listMyWaitlist(c.actor)),
+    route('GET', '/me/assignments', (api, p, c) => api.listMyAssignments(c.actor)),
+    route('POST', '/checkin', (api, p, c) => api.checkIn(c.actor, c.body)),
     route('GET', '/events', (api, p, c) => api.listEvents(c.query)),
     route('POST', '/events', (api, p, c) => api.createEvent(c.actor, c.body), 201),
     route('GET', '/events/:eventId', (api, [eventId], c) => api.getEvent(c.actor, eventId)),
@@ -65,12 +67,19 @@ const ROUTES = [
         api.updateEvent(c.actor, eventId, c.body)),
     route('POST', '/events/:eventId/publish', (api, [eventId], c) =>
         api.publishEvent(c.actor, eventId)),
+    route('GET', '/events/:eventId/staff', (api, [eventId], c) => api.listStaff(c.actor, eventId)),
+    route('POST', '/events/:eventId/staff', (api, [eventId], c) =>
+        api.addStaff(c.actor, eventId, c.body), 201),
+    route('DELETE', '/events/:eventId/staff/:staffId', (api, [eventId, staffId], c) =>
+        api.removeStaff(c.actor, eventId, staffId)),
     route('GET', '/events/:eventId/bookings', (api, [eventId], c) =>
         api.listEventBookings(c.actor, eventId)),
     route('POST', '/events/:eventId/bookings', (api, [eventId], c) =>
         api.createBooking(c.actor, eventId, c.body), 201),
     route('GET', '/events/:eventId/bookings/:reference', (api, [eventId, reference], c) =>
         api.getBooking(c.actor, eventId, reference)),
+    route('GET', '/events/:eventId/bookings/:reference/ticket', (api, [eventId, reference], c) =>
+        api.getTicket(c.actor, eventId, reference)),
     route('POST', '/events/:eventId/bookings/:reference/pay', (api, [eventId, reference], c) =>
         api.payBooking(c.actor, eventId, reference, c.body)),
     route('POST', '/events/:eventId/bookings/:reference/cancel', (api, [eventId, reference], c) =>
@@ -100,6 +109,7 @@ function isApiPath(pathname) {
         pathname.startsWith('/events/') ||
         pathname === '/signup' ||
         pathname === '/login' ||
+        pathname === '/checkin' ||
         pathname === '/me' ||
         pathname.startsWith('/me/') ||
         pathname.startsWith('/waitlist/')

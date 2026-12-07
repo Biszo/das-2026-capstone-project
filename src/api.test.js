@@ -401,3 +401,78 @@ test('the waitlist works over HTTP: join, get offered, leave, and the offer pass
     assert.equal(paid.body.status, 'paid');
     assert.equal((await call(base, 'GET', '/me/waitlist', { token: bayo })).body[0].status, 'fulfilled');
 });
+
+
+test('tickets and check-in work over HTTP: ticket, staff, scan, forged code, second scan', async (t) => {
+    const base = await start(t);
+    const olu = await signup(base, 'organizer', 'Olu');
+    const kemi = await signup(base, 'organizer', 'Kemi');
+    const ada = await signup(base, 'attendee', 'Ada');
+    const bayo = await signup(base, 'attendee', 'Bayo');
+    await call(base, 'POST', '/events', { token: olu, body: eventInput() });
+    await call(base, 'POST', '/events/evt_1/publish', { token: olu });
+    const booked = await call(base, 'POST', '/events/evt_1/bookings', { token: ada, body: seat });
+    const path = `/events/evt_1/bookings/${booked.body.reference}`;
+
+    // No ticket until the booking is paid, and only for the buyer.
+    assert.equal((await call(base, 'GET', `${path}/ticket`, { token: ada })).status, 409);
+    await call(base, 'POST', `${path}/pay`, { token: ada, body: { cardNumber: GOOD_CARD } });
+    const ticket = await call(base, 'GET', `${path}/ticket`, { token: ada });
+    assert.equal(ticket.status, 200);
+    assert.match(ticket.body.code, /^TKT-\d{6}\.[A-Za-z0-9_-]{22}$/);
+    assert.equal((await call(base, 'GET', `${path}/ticket`, { token: bayo })).status, 404);
+    assert.equal((await call(base, 'GET', `${path}/ticket`)).status, 401);
+
+    // The organizer creates a staff login for the event. Another organizer cannot.
+    const staffBody = { email: 'gate@example.com', name: 'Gate', password: 'a long password' };
+    assert.equal((await call(base, 'POST', '/events/evt_1/staff', { token: kemi, body: staffBody })).status, 403);
+    const added = await call(base, 'POST', '/events/evt_1/staff', { token: olu, body: staffBody });
+    assert.equal(added.status, 201);
+    assert.equal(added.body.created, true);
+    const listed = await call(base, 'GET', '/events/evt_1/staff', { token: olu });
+    assert.deepEqual(listed.body.map((member) => member.email), ['gate@example.com']);
+
+    const login = await call(base, 'POST', '/login', {
+        body: { email: 'gate@example.com', password: 'a long password' },
+    });
+    assert.equal(login.status, 200);
+    assert.equal(login.body.user.role, 'staff');
+    const gate = login.body.token;
+    const mine = await call(base, 'GET', '/me/assignments', { token: gate });
+    assert.deepEqual(mine.body.map((event) => event.id), ['evt_1']);
+
+    // The door.
+    const scan = (token, code) => call(base, 'POST', '/checkin', { token, body: { code } });
+    assert.equal((await scan(undefined, ticket.body.code)).status, 401);
+    assert.equal((await scan(ada, ticket.body.code)).status, 403);
+    assert.equal((await scan(olu, ticket.body.code)).status, 403);
+
+    const forged = ticket.body.code.slice(0, -1) + (ticket.body.code.endsWith('A') ? 'B' : 'A');
+    const refusedForged = await scan(gate, forged);
+    assert.equal(refusedForged.status, 400);
+    assert.equal(refusedForged.body.error.code, 'INVALID_TICKET');
+    assert.equal((await scan(gate, 'hello')).status, 400);
+
+    const welcome = await scan(gate, ticket.body.code);
+    assert.equal(welcome.status, 200);
+    assert.equal(welcome.body.checkedIn, true);
+    assert.equal(welcome.body.attendeeName, 'Ada');
+
+    const second = await scan(gate, ticket.body.code);
+    assert.equal(second.status, 409);
+    assert.equal(second.body.error.code, 'ALREADY_CHECKED_IN');
+    assert.deepEqual(Object.keys(second.body), ['error']);
+
+    // The staff member can be removed again, and then loses the door.
+    const removed = await call(base, 'DELETE', `/events/evt_1/staff/${added.body.id}`, { token: olu });
+    assert.equal(removed.status, 200);
+    assert.equal((await call(base, 'DELETE', `/events/evt_1/staff/${added.body.id}`, { token: olu })).status, 404);
+    const another = await call(base, 'POST', '/events/evt_1/bookings', {
+        token: bayo,
+        body: { ...seat, attendeeName: 'Bayo' },
+    });
+    const anotherPath = `/events/evt_1/bookings/${another.body.reference}`;
+    await call(base, 'POST', `${anotherPath}/pay`, { token: bayo, body: { cardNumber: GOOD_CARD } });
+    const bayoTicket = await call(base, 'GET', `${anotherPath}/ticket`, { token: bayo });
+    assert.equal((await scan(gate, bayoTicket.body.code)).status, 403);
+});

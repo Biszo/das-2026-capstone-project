@@ -23,7 +23,6 @@ function toApiError(error) {
     return new ApiError(500, 'INTERNAL', 'Something went wrong.');
 }
 
-// Wraps a service function so every failure leaves as an ApiError.
 function guarded(fn) {
     return async (...args) => {
         try {
@@ -36,7 +35,6 @@ function guarded(fn) {
     };
 }
 
-// createEvent and the search/sort helpers report bad input with a TypeError.
 function asValidation(fn) {
     try {
         return fn();
@@ -73,13 +71,11 @@ function validateTierName(tierName) {
     }
 }
 
-// AUTHENTICATION: is there a logged-in user at all?
 function requireLogin(actor) {
     if (!actor) throw new ApiError(401, 'UNAUTHENTICATED', 'Please log in.');
     return actor;
 }
 
-// AUTHORIZATION, part 1: is this the right kind of account?
 function requireRole(actor, role) {
     requireLogin(actor);
     if (actor.role !== role) {
@@ -88,7 +84,6 @@ function requireRole(actor, role) {
     return actor;
 }
 
-// Mock payment: no real money moves. This test card number is always declined.
 async function mockPayment({ cardNumber }) {
     if (cardNumber === '4000000000000002') {
         return { approved: false, reason: 'The card was declined.' };
@@ -96,7 +91,6 @@ async function mockPayment({ cardNumber }) {
     return { approved: true };
 }
 
-// The outside world says "evt_1"; the database uses the plain number 1.
 function parseEventId(eventId) {
     const match = /^evt_(\d+)$/.exec(String(eventId));
     if (!match) throw new ApiError(404, 'NOT_FOUND', `Event "${eventId}" was not found.`);
@@ -120,7 +114,6 @@ function presentEvent(event) {
     };
 }
 
-// The buyer's user id stays inside the server.
 function presentBooking(booking) {
     const { userId, ...visible } = booking;
     return { ...visible, eventId: `evt_${booking.eventId}` };
@@ -136,15 +129,11 @@ const DEFAULT_OFFER_MS = 15 * 60 * 1000;
 
 function createServices(store, options = {}) {
     const processPayment = options.processPayment || mockPayment;
-    // The clock is passed in, so tests can move time by hand instead of waiting.
     const now = options.now || (() => Date.now());
     const holdMs = options.holdMs ?? DEFAULT_HOLD_MS;
     const offerMs = options.offerMs ?? DEFAULT_OFFER_MS;
 
-    // Gives back the seats of unpaid bookings whose time has run out. The freed seats are then
-    // offered to the waitlist, so an offer that runs out passes to the next person.
     const sweep = () => store.expireHolds(now(), offerMs);
-    // Every request starts by doing that, so nobody ever sees seats that should be free.
     const fresh = (fn) => async (...args) => {
         await sweep();
         return fn(...args);
@@ -156,14 +145,12 @@ function createServices(store, options = {}) {
         return event;
     }
 
-    // AUTHORIZATION, part 2: does this event belong to this organizer?
     function requireOwner(actor, event) {
         if (event.organizerId !== actor.id) {
             throw new ApiError(403, 'FORBIDDEN', 'This event belongs to another organizer.');
         }
     }
 
-    // Drafts are private: only the organizer who made one can see it.
     async function requireVisibleEvent(actor, eventId) {
         const event = await requireEvent(eventId);
         const isOwner = Boolean(actor) && event.organizerId === actor.id;
@@ -173,8 +160,6 @@ function createServices(store, options = {}) {
         return event;
     }
 
-    // A booking can be seen by the person who made it. With ownerOnly false, the
-    // organizer of the event can see it too. Anyone else is told it does not exist.
     async function findAccessibleBooking(actor, event, reference, { ownerOnly }) {
         const booking = await store.getBooking(event.id, reference);
         const isBuyer = Boolean(booking) && booking.userId === actor.id;
@@ -202,7 +187,6 @@ function createServices(store, options = {}) {
         requireOwner(actor, event);
         const body = input || {};
         const pick = (key) => (body[key] === undefined ? event[key] : body[key]);
-        // Reuse the same validation as creating an event.
         const checked = asValidation(() =>
             createEvent(pick('name'), event.tiers, { city: pick('city'), date: pick('date') }),
         );
@@ -307,14 +291,11 @@ function createServices(store, options = {}) {
             throw new ApiError(400, 'VALIDATION', 'cardNumber must be 16 digits.');
         }
 
-        // Refuse before taking any money if the booking cannot be paid.
         const target = nextState(booking.status, 'pay');
 
         const result = await processPayment({ amountKobo: booking.totalPriceKobo, cardNumber });
         if (!result.approved) throw new ApiError(402, 'PAYMENT_DECLINED', result.reason);
 
-        // Only mark it paid if it is STILL in the state we checked: it may have
-        // been cancelled while we waited for the payment.
         const change = await store.changeBookingStatus(reference, booking.status, target);
         if (!change.changed) {
             throw new ApiError(409, 'INVALID_TRANSITION', 'The booking changed while the payment was being processed.');
@@ -322,13 +303,11 @@ function createServices(store, options = {}) {
         return presentBooking(await store.getBooking(event.id, reference));
     }
 
-    // What would cancelling give back? Changes nothing: the website shows this before asking
-    // the person to confirm.
     async function quoteCancellation(actor, eventId, reference) {
         requireLogin(actor);
         const event = await requireEvent(eventId);
         const booking = await findAccessibleBooking(actor, event, reference, { ownerOnly: true });
-        nextState(booking.status, 'cancel'); // refuses bookings that cannot be cancelled at all
+        nextState(booking.status, 'cancel');
         if (booking.status === 'pending') {
             return { allowed: true, percent: 0, refundKobo: 0, paid: false };
         }
@@ -363,9 +342,6 @@ function createServices(store, options = {}) {
             refundKobo = quote.refundKobo;
         }
 
-        // The status change, the refund amount, the seats and the offer to the next person on
-        // the waitlist all happen in one step, and only if the booking is STILL in the state we
-        // checked. A second cancel finds nothing to do.
         const change = await store.changeBookingStatus(reference, booking.status, target, {
             releaseSeats: true,
             refundKobo,
@@ -457,9 +433,18 @@ function createServices(store, options = {}) {
         joinWaitlist: guarded(fresh(joinWaitlist)),
         leaveWaitlist: guarded(fresh(leaveWaitlist)),
         listMyWaitlist: guarded(fresh(listMyWaitlist)),
-        // Used by the scheduled job. Returns how many bookings expired.
         expireHolds: guarded(sweep),
     };
 }
 
-module.exports = { createServices, ApiError, toApiError, guarded };
+module.exports = {
+    createServices,
+    ApiError,
+    toApiError,
+    guarded,
+    requireLogin,
+    requireRole,
+    parseEventId,
+    presentEvent,
+    presentBooking,
+};
